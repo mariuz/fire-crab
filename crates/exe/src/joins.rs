@@ -462,7 +462,7 @@ impl Exec<'_> {
         let mut at = stream;
         loop {
             let Stream::Join { streams, on, kind } = at else { return Ok(None) };
-            if streams.iter().any(|s| lateral(s, streams)) {
+            if streams.is_empty() || streams.iter().any(|s| lateral(s, streams)) {
                 return Ok(None);
             }
             let on = on.as_ref();

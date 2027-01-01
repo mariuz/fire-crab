@@ -87,7 +87,10 @@
 //! branch under a cast wrapper refuses: its descriptor lives in the
 //! catalog, and this compiler never guesses one.
 
+mod trees;
+use trees::{recursive_members, RecMember, Tree};
 mod names;
+use fire_crab_ods::decfloat::literal_is_decimal;
 use names::PutName;
 
 /// The BLR bytes this slice emits, every constant read back from the
@@ -572,7 +575,10 @@ enum Val {
     SysFn(String, Vec<Val>),
     /// an exponent literal, the source text the engine's blr_double
     /// literal carries
+    /// (a DECFLOAT(34) where a double cannot hold it: [literal_is_decimal])
     DoubleLit(String),
+    /// an exact number past BIGINT, by its text and scale
+    Int128Lit(String, i8),
     /// a hex literal's bytes - text2 in OCTETS
     Bytes(Vec<u8>),
     /// a text literal stamped with an EXPLICIT set (CRYPT_HASH's algorithm
@@ -1534,6 +1540,8 @@ fn stamp_val(v: &mut Val, cn: &str) {
 /// LIKE and MISSING, double negation cancelled.
 fn negate(b: Bool) -> Bool {
     match b {
+        // (`NOT TRUE` is FALSE, as a condition - measured)
+        Bool::Cmp(CmpOp::Eql, Val::Bool(v), Val::Bool(true)) => Bool::Cmp(CmpOp::Eql, Val::Bool(!v), Val::Bool(true)),
         Bool::And(l, r) => Bool::Or(Box::new(negate(*l)), Box::new(negate(*r))),
         Bool::Or(l, r) => Bool::And(Box::new(negate(*l)), Box::new(negate(*r))),
         Bool::Not(inner) => *inner,
@@ -1573,6 +1581,8 @@ enum Tok {
     /// (`-9223372036854775808` is BIGINT's minimum; measured: a routine
     /// `RETURN -9223372036854775808` compiles and returns it)
     Int64Edge,
+    /// an exact number past BIGINT, by its text and scale
+    Int128(String, i8),
     Dec(i64, i8),
     /// an EXPONENT literal (`1e0`, `1.5E-3`): the engine stores it as a
     /// blr_double literal carrying the SOURCE TEXT (measured: `151B 0300
@@ -1683,7 +1693,13 @@ thread_local! {
 /// The routine's own text of the tokens `from..to`.
 fn text_as_written(from: usize, to: usize) -> Option<String> {
     ROUTINE_TEXT.with(|t| {
+        // (a token's place is counted in characters)
         let (text, at) = &*t.borrow();
+        if !text.is_ascii() {
+            let end = at.get(to).copied().unwrap_or(usize::MAX);
+            let from = *at.get(from)?;
+            return Some(text.chars().skip(from).take(end.checked_sub(from)?).collect::<String>().trim_end().to_string());
+        }
         Some(text.get(*at.get(from)?..at.get(to).copied().unwrap_or(text.len()))?.trim_end().to_string())
     })
 }
@@ -1763,6 +1779,19 @@ struct SubDebug {
     /// its BEGIN's token: the place its declaration is given
     begin: usize,
     map: Vec<u8>,
+}
+
+/// A number past BIGINT: an INT128, and past that a DECFLOAT(34), each by its
+/// text.
+fn wide_number(text: String, scale: i8) -> Tok {
+    match fire_crab_ods::decfloat::int128_literal(&text) {
+        Some(_) => Tok::Int128(text, scale),
+        // (the lowest INT128 is written with its sign)
+        None if text.replace('.', "").trim_start_matches('0') == "170141183460469231731687303715884105728" => {
+            Tok::Int128(text, scale)
+        }
+        None => Tok::Double(text),
+    }
 }
 
 fn lex(sql: &str) -> Option<Vec<Tok>> {
@@ -1874,6 +1903,20 @@ fn lex(sql: &str) -> Option<Vec<Tok>> {
                 }
                 out.push(Tok::Str(v));
             }
+            // `q'{it's}'`: up to the closing delimiter before a quote
+            'q' | 'Q' if b.get(i + 1) == Some(&'\'') && b.get(i + 2).is_some() => {
+                let close = match b[i + 2] {
+                    '(' => ')',
+                    '[' => ']',
+                    '{' => '}',
+                    '<' => '>',
+                    c => c,
+                };
+                let start = i + 3;
+                let end = (start..b.len()).find(|&k| b[k] == close && b.get(k + 1) == Some(&'\''))?;
+                out.push(Tok::Str(fire_crab_ods::names::bare_string(b[start..end].iter().collect())));
+                i = end + 2;
+            }
             '"' => {
                 // a DELIMITED identifier: the name EXACTLY as written
                 // (case, blanks, keywords), `""` one quote - the engine's
@@ -1916,6 +1959,17 @@ fn lex(sql: &str) -> Option<Vec<Tok>> {
                 }
                 out.push(Tok::Ident(v));
             }
+            '0' if matches!(b.get(i + 1), Some('x' | 'X')) && b.get(i + 2).is_some_and(|c| c.is_ascii_hexdigit()) => {
+                let digits: String = b[i + 2..].iter().take_while(|c| c.is_ascii_hexdigit()).collect();
+                i += 2 + digits.len();
+                if digits.len() > 32 || b.get(i).is_some_and(|c| c.is_alphanumeric() || *c == '_' || *c == '$') {
+                    return None;
+                }
+                out.push(match fire_crab_ods::decfloat::hex_literal(&digits) {
+                    Some(n) => Tok::Int(n),
+                    None => Tok::Int128(format!("0X{digits}"), 0),
+                });
+            }
             d if d.is_ascii_digit() => {
                 let start = i;
                 while i < b.len() && b[i].is_ascii_digit() {
@@ -1929,13 +1983,17 @@ fn lex(sql: &str) -> Option<Vec<Tok>> {
                     }
                     let digits: String =
                         b[start..fs - 1].iter().chain(&b[fs..i]).collect();
-                    out.push(Tok::Dec(digits.parse().ok()?, -((i - fs) as i8)));
+                    let scale = -i8::try_from(i - fs).ok()?;
+                    out.push(match digits.parse() {
+                        Ok(n) => Tok::Dec(n, scale),
+                        Err(_) => wide_number(b[start..i].iter().collect(), scale),
+                    });
                 } else {
                     let digits: String = b[start..i].iter().collect();
                     match digits.parse::<i64>() {
                         Ok(n) => out.push(Tok::Int(n)),
                         Err(_) if digits.trim_start_matches('0') == "9223372036854775808" => out.push(Tok::Int64Edge),
-                        Err(_) => return None,
+                        Err(_) => out.push(wide_number(digits, 0)),
                     }
                     // `1.` IS THE INTEGER: a point with no digit after it
                     // adds no scale (measured: `1. / 3` stores two
@@ -2122,6 +2180,8 @@ struct Derived {
     wins: Vec<Win>,
     /// a UNION as the body ([P::derived_union])
     union: Option<DerivedUnion>,
+    /// ...or any other select at all, or a recursion ([P::tree_body])
+    tree: Option<Tree>,
     /// JOIN / comma steps after the inner relation: the nested rse holds
     /// the join chain (left-nested heads, per-stream alias text, the ONs)
     /// or the flat stream list, exactly as a statement's rse (measured
@@ -2194,6 +2254,20 @@ enum MapEntry {
     Hypo(String, Vec<Val>, Vec<(bool, Val)>),
 }
 
+/// [P::ready_to_read]
+#[allow(clippy::type_complexity)]
+struct Ready {
+    streams: usize,
+    scopes: (Option<(usize, usize)>, Option<(usize, usize)>, Option<usize>, Option<usize>, Option<usize>),
+    agg_map: Vec<MapEntry>,
+    win_found: Vec<WinSpec>,
+    win_cap: Option<(usize, u8)>,
+    agg: (bool, u8),
+    used: Vec<(String, usize, usize, Option<Vec<String>>, bool)>,
+    base: u8,
+    locked: usize,
+}
+
 struct P<'a> {
     t: &'a [Tok],
     i: usize,
@@ -2228,6 +2302,18 @@ struct P<'a> {
     cursor_src: Option<String>,
     /// ...its columns' names, once it is read
     cursor_columns: Vec<String>,
+    /// the names of the columns of the select read last
+    item_names: Vec<Option<String>>,
+    /// the members of the recursive CTEs that read their own CTE
+    more: &'a [RecMember],
+    /// what such a member reads the CTE by: the name, each column, and how
+    /// many sources the member has beside it
+    itself: Option<(String, Vec<(String, Val)>, usize)>,
+    /// the CTEs being read now: inside, the name is a table's
+    open_ctes: Vec<String>,
+    /// the types of columns read by slot - a derived table's union, aggregate
+    /// or recursion - by context and slot
+    fid_types: std::collections::HashMap<(u8, u16), BranchDsc>,
     /// a routine's DECLARED types by name - its inputs, outputs and
     /// locals - so a CASE / IIF / COALESCE branch naming one types by
     /// its declaration ([P::branch_dsc]); a name not here refuses as
@@ -2255,13 +2341,6 @@ struct P<'a> {
     /// the current select's aggregate context (stream ctx + 1) -
     /// what HAVING/ORDER BY fids address
     agg_fid_ctx: u8,
-    /// the open recursion's recurse contexts (one tower middle per
-    /// cte reference) and its columns' descriptors off the anchor's
-    /// catalog row - what FILTER's CAST and CASE/IN unification type
-    /// recurse fids through (slice 53, measured L11/L19: the RAW
-    /// anchor type, not the union's int64)
-    rec_fid_ctxs: Vec<u8>,
-    rec_col_dsc: Vec<Option<Dsc>>,
     /// domain-validation mode: VALUE means blr_fid(0, 0)
     domain_value: bool,
     /// declared cursor names in declaration order (their numbers)
@@ -2298,7 +2377,7 @@ struct P<'a> {
     /// reference expands one as a DERIVED table with the cte name as
     /// alias (probed: the engine inlines exactly that); each cte
     /// must be referenced exactly once
-    ctes: Vec<(String, usize, usize, bool)>,
+    ctes: Vec<(String, usize, usize, Option<Vec<String>>, bool)>,
     /// compiled subroutine declaration blobs, spliced in source order
     sub_decls: Vec<Vec<u8>>,
     /// parallel: each one's source map
@@ -2388,6 +2467,11 @@ impl<'a> P<'a> {
             union_branch: false,
             cursor_src: None,
             cursor_columns: Vec::new(),
+            item_names: Vec::new(),
+            more: &[],
+            itself: None,
+            open_ctes: Vec::new(),
+            fid_types: Default::default(),
             var_dscs: Default::default(),
             no_bare: false,
             written: None,
@@ -2405,8 +2489,6 @@ impl<'a> P<'a> {
             pending_loop_label: None,
             proc: None,
             agg_fid_ctx: 1,
-            rec_fid_ctxs: Vec::new(),
-            rec_col_dsc: Vec::new(),
             domain_value: false,
             cursors: Vec::new(),
             cursor_decls: Vec::new(),
@@ -2473,6 +2555,20 @@ impl<'a> P<'a> {
     /// through the catalog, which this catalog-free compiler refuses
     /// rather than guessing.
     fn field(&self, qualifier: Option<&str>, name: &str) -> Option<Val> {
+        if self.itself.is_none() {
+            return self.field_of_streams(qualifier, name);
+        }
+        if let (Some(_), Some(v)) = (qualifier, self.field_of_itself(qualifier, name, None)) {
+            return v;
+        }
+        let found = self.field_of_streams(qualifier, name);
+        match qualifier {
+            None => self.field_of_itself(None, name, found.as_ref()).unwrap_or(found),
+            _ => found,
+        }
+    }
+
+    fn field_of_streams(&self, qualifier: Option<&str>, name: &str) -> Option<Val> {
         // Which stream a reference names (then the tail translates a
         // DERIVED stream's outer name). A stream answers to its alias, else
         // to its relation's name - but an ALIAS-LESS DERIVED table answers to
@@ -2740,7 +2836,7 @@ impl<'a> P<'a> {
     /// table `(SELECT cols FROM name [WHERE ...]) ALIAS`
     fn stream_item(&mut self) -> Option<Stream> {
         if matches!(self.t.get(self.i), Some(Tok::LParen))
-            && matches!(self.t.get(self.i + 1), Some(Tok::Ident(w)) if w == "SELECT")
+            && matches!(self.t.get(self.i + 1), Some(Tok::Ident(w)) if w == "SELECT" || w == "WITH")
         {
             return self.derived_item();
         }
@@ -2751,20 +2847,42 @@ impl<'a> P<'a> {
                 .ctes
                 .iter()
                 .position(|(n, ..)| n == w)
-                .map(|ci| (ci, self.ctes[ci].clone()));
-            if let Some((ci, (name, start, end, used))) = hit {
-                if used {
-                    return None; // a second reference: unprobed
+                .map(|ci| (ci, self.ctes[ci].clone()))
+                .filter(|(_, c)| !self.open_ctes.contains(&c.0));
+            if let Some((ci, (name, start, end, listed, _))) = hit {
+                self.ctes[ci].4 = true;
+                let mut after = self.i + 1;
+                if matches!((self.t.get(after), self.t.get(after + 1)), (Some(Tok::Ident(w)), Some(Tok::Ident(a))) if w == "AS" && !is_keyword(a)) {
+                    after += 1;
                 }
-                self.ctes[ci].3 = true;
-                let after = self.i + 1;
+                let called = match self.t.get(after) {
+                    Some(Tok::Ident(a)) if !is_keyword(a) => Some(a.clone()),
+                    _ => None,
+                };
+                let itself = self.more.iter().any(|m| m.cte == name && m.at >= start && m.at < end);
+                let was = self.ready_to_read();
                 self.i = start;
-                let st = self.derived_body(name)?;
-                if self.i != end {
-                    return None;
-                }
+                let simple = if itself || listed.is_some() || called.is_some() {
+                    None
+                } else {
+                    self.derived_body(name.clone()).filter(|_| self.i == end)
+                };
+                let st = match simple {
+                    Some(st) => st,
+                    None => {
+                        self.read_again(was);
+                        self.i = start;
+                        let st = self.tree_body(listed, Some(&name))?;
+                        if self.i != end {
+                            return None;
+                        }
+                        Stream { alias: Some(name), ..st }
+                    }
+                };
                 self.i = after;
-                return Some(st);
+                let Some(called) = called else { return Some(st) };
+                self.i += 1;
+                return Some(Stream { alias: Some(called), ..st });
             }
         }
         let Some(Tok::Ident(name)) = self.t.get(self.i) else {
@@ -2939,6 +3057,37 @@ impl<'a> P<'a> {
         }
     }
 
+    /// Is it a CTE's name here?
+    fn reads_cte(&self, name: &str) -> bool {
+        self.ctes.iter().any(|c| c.0 == name) && !self.open_ctes.iter().any(|o| o == name)
+    }
+
+    /// What a second reading of a source starts from, should the first fail.
+    #[allow(clippy::type_complexity)]
+    fn ready_to_read(&mut self) -> Ready {
+        Ready {
+            streams: self.streams.len(),
+            scopes: (self.merge_scope, self.join_scope, self.outer, self.host, self.sub),
+            agg_map: self.agg_map.clone(),
+            win_found: self.win_found.clone(),
+            win_cap: self.win_cap,
+            agg: (self.agg_mode, self.agg_fid_ctx),
+            used: self.ctes.clone(),
+            base: self.base,
+            locked: self.locked_tables.len(),
+        }
+    }
+
+    fn read_again(&mut self, was: Ready) {
+        self.streams.truncate(was.streams);
+        (self.merge_scope, self.join_scope, self.outer, self.host, self.sub) = was.scopes;
+        (self.agg_map, self.win_found, self.win_cap) = (was.agg_map, was.win_found, was.win_cap);
+        (self.agg_mode, self.agg_fid_ctx) = was.agg;
+        self.ctes = was.used;
+        self.base = was.base;
+        self.locked_tables.truncate(was.locked);
+    }
+
     /// `(<value>, ..)`, each a literal, a variable, or arithmetic over them.
     fn plain_arguments(&mut self) -> Option<Vec<Val>> {
         fn plain(v: &Val) -> bool {
@@ -2961,11 +3110,26 @@ impl<'a> P<'a> {
     /// re-push at the same index.
     fn derived_item(&mut self) -> Option<Stream> {
         self.i += 1; // (
-        let st = self.derived_body(String::new())?;
-        if !matches!(self.t.get(self.i), Some(Tok::RParen)) {
+        // a WITH of its own
+        let known = self.ctes.len();
+        if self.kw("WITH") {
+            let _ = self.kw("RECURSIVE");
+            self.parse_cte()?;
+        }
+        let (start, was) = (self.i, self.ready_to_read());
+        let simple = self.derived_body(String::new()).filter(|_| matches!(self.t.get(self.i), Some(Tok::RParen)));
+        let st = match simple {
+            Some(st) => st,
+            None => {
+                self.read_again(was);
+                self.i = start;
+                self.tree_body(None, None)?
+            }
+        };
+        self.i += 1;
+        if self.ctes.drain(known..).any(|c| !c.4) {
             return None;
         }
-        self.i += 1;
         // an alias-less derived table nests a plain blr_relation (measured)
         let alias = match self.t.get(self.i) {
             Some(Tok::Ident(a)) if !is_keyword(a) => {
@@ -3061,7 +3225,7 @@ impl<'a> P<'a> {
         let Some(Tok::Ident(name)) = self.t.get(self.i) else {
             return None;
         };
-        if is_keyword(name) {
+        if is_keyword(name) || self.reads_cte(name) {
             return None;
         }
         let name = name.clone();
@@ -3503,6 +3667,7 @@ impl<'a> P<'a> {
                 agg,
                 wins,
                 union: None,
+                tree: None,
                 joins,
             })),
             sub: self.in_sub,
@@ -4337,6 +4502,8 @@ impl<'a> P<'a> {
                 Val::Int(n) => Val::Int(n.checked_neg()?),
                 Val::Int64(n) => Val::Int64(n.checked_neg()?),
                 Val::Dec(r, sc) => Val::Dec(r.checked_neg()?, sc),
+                Val::DoubleLit(t) if !t.starts_with('-') => Val::DoubleLit(format!("-{t}")),
+                Val::Int128Lit(t, sc) if !t.starts_with('0') => Val::Int128Lit(format!("-{t}"), sc),
                 other => Val::Neg(Box::new(other)),
             });
         }
@@ -4552,6 +4719,10 @@ impl<'a> P<'a> {
                 let Some(Tok::Ident(name)) = self.t.get(self.i) else {
                     return None;
                 };
+                // `:NEW.<column>`: what it is without the colon
+                if matches!(name.as_str(), "NEW" | "OLD") && matches!(self.t.get(self.i + 1), Some(Tok::Dot)) && self.base == 0 && self.streams.first().is_some_and(|s| s.name == "OLD") {
+                    return self.val_atom_inner();
+                }
                 if let Some(idx) = self.in_params.iter().position(|n| n == name) {
                     self.i += 1;
                     return Some(Val::InParam(idx as u16));
@@ -4642,6 +4813,9 @@ impl<'a> P<'a> {
             },
             Tok::Dec(r, s) => Val::Dec(i32::try_from(*r).ok()?, *s),
             Tok::Double(text) => Val::DoubleLit(text.clone()),
+            // (an INT128's highest number and one more has the sign before it)
+            Tok::Int128(text, s) => Val::Int128Lit(text.clone(), *s),
+            Tok::Int64Edge => Val::Int128Lit("9223372036854775808".into(), 0),
             Tok::Hex(bytes) => Val::Bytes(bytes.clone()),
             Tok::Str(s) => Val::Str(s.clone()),
             Tok::LParen => {
@@ -5228,7 +5402,7 @@ impl<'a> P<'a> {
                 }
             } else {
                 self.i = start;
-                let v = self.val()?;
+                let v = self.any_val()?;
                 let mut alias: Option<String> = None;
                 if self.kw("AS") {
                     let Some(Tok::Ident(a)) = self.t.get(self.i) else {
@@ -5421,7 +5595,7 @@ impl<'a> P<'a> {
             let (ranges, from_at) = self.split_branch_items()?;
             self.i = from_at + 1;
             let Some(Tok::Ident(table)) = self.t.get(self.i) else { return None };
-            if is_keyword(table) {
+            if is_keyword(table) || self.reads_cte(table) {
                 return None;
             }
             let table = table.clone();
@@ -5516,6 +5690,7 @@ impl<'a> P<'a> {
                 agg: None,
                 wins: Vec::new(),
                 union: Some(DerivedUnion { all: all.unwrap_or(false), branches }),
+                tree: None,
                 joins: Vec::new(),
             })),
             sub: self.in_sub,
@@ -5686,7 +5861,8 @@ impl<'a> P<'a> {
         let n_wins = st.derived.as_ref().map_or(0, |d| {
             let subs = d.wher.as_ref().map_or(Vec::new(), |w| collect_subqs(|c| c.bool(w)));
             let subs: usize = subs.into_iter().map(|q| engine_slots_subq(q).map_or(0, |s| s.len())).sum();
-            d.wins.len() + d.union.as_ref().map_or(0, |u| u.branches.len()) + d.joins.len() + subs
+            let tree = d.tree.as_ref().map_or(0, |t| t.span.saturating_sub(1) as usize);
+            d.wins.len() + d.union.as_ref().map_or(0, |u| u.branches.len()) + d.joins.len() + subs + tree
         });
         for _ in 0..n_wins {
             self.streams.push(Stream {
@@ -5824,18 +6000,6 @@ impl<'a> P<'a> {
         catalog_type(&st.name, name)
     }
 
-    /// [P::branch_dsc], and a concatenation of texts of one set: varying, as
-    /// long as both together.
-    fn concat_dsc(&self, v: &Val) -> Option<BranchDsc> {
-        let Val::Concat(a, b) = v else { return self.branch_dsc(v) };
-        match (self.concat_dsc(a)?, self.concat_dsc(b)?) {
-            (BranchDsc::Text { chars: x, cs: p, .. }, BranchDsc::Text { chars: y, cs: q, .. }) if p == q => {
-                Some(BranchDsc::Text { varying: true, chars: x.checked_add(y)?, cs: p })
-            }
-            _ => None,
-        }
-    }
-
     /// The type of a value the compiler keeps in a variable of its own:
     /// what a UNION's column would have, and a scalar subquery's item.
     fn value_dsc(&self, v: &Val) -> Option<Dsc> {
@@ -5896,6 +6060,7 @@ impl<'a> P<'a> {
     fn derived_dsc(&self, v: &Val) -> Option<BranchDsc> {
         match v {
             Val::DerivedWrap(_, e) | Val::DerivedWrapN(_, e) => self.union_branch_dsc(e),
+            Val::Fid(ctx, slot) if self.fid_types.contains_key(&(*ctx, *slot)) => self.branch_dsc(v),
             Val::Fid(ctx, slot) => {
                 // (the aggregate's context is the one after the table's)
                 let at = (ctx.checked_sub(self.base)? as usize).checked_sub(1)?;
@@ -5930,7 +6095,9 @@ impl<'a> P<'a> {
             Val::Int(_) => BranchDsc::Exact(blr::LONG, 0),
             Val::Int64(_) => BranchDsc::Exact(blr::INT64, 0),
             Val::Dec(_, sc) => BranchDsc::Exact(blr::INT64, *sc),
+            Val::DoubleLit(t) if literal_is_decimal(t) => BranchDsc::DecFloat(true),
             Val::DoubleLit(_) => BranchDsc::Approx(true),
+            Val::Int128Lit(_, sc) => BranchDsc::Exact(26, *sc),
             // a BOOLEAN branch: TRUE / FALSE, or a condition read as a value
             Val::Bool(_) | Val::BoolVal(_) => BranchDsc::Boolean,
             Val::Str(t) => {
@@ -5958,15 +6125,13 @@ impl<'a> P<'a> {
                 let d = typing_of(v).or_else(|| self.field_dsc(*ctx, name))?;
                 dsc_to_branch(d)?
             }
-            // a recurse fid types through the open recursion's
-            // anchor row (slice 53); any other fid stays untyped
-            Val::Fid(c, s) => {
-                if !self.rec_fid_ctxs.contains(c) {
-                    return None;
-                }
-                let d = self.rec_col_dsc.get(*s as usize)?.clone()?;
-                dsc_to_branch(d)?
-            }
+            Val::Fid(c, s) if self.fid_types.contains_key(&(*c, *s)) => self.fid_types[&(*c, *s)],
+            // (what HAVING and ORDER BY say of an aggregate)
+            Val::Fid(c, s) if self.agg_mode && *c == self.agg_fid_ctx => match self.agg_map.get(*s as usize)? {
+                MapEntry::Agg(blr::AGG_MAX | blr::AGG_MIN, Some(a)) => self.branch_dsc(a)?,
+                MapEntry::Agg(verb, arg) => dsc_to_branch(self.agg_dsc(*verb, arg)?)?,
+                _ => return None,
+            },
             _ => return None,
         })
     }
@@ -6011,6 +6176,10 @@ impl<'a> P<'a> {
                 let cs = match (csa, csb) {
                     (Some(x), Some(y)) if x == y => x,
                     (Some(x), None) | (None, Some(x)) => x,
+                    // (`getResultTextType`: NONE gives way - a literal's, of
+                    // ASCII characters)
+                    (Some(x), Some(0)) if matches!(**b, Val::Str(_)) => x,
+                    (Some(0), Some(y)) if matches!(**a, Val::Str(_)) => y,
                     _ => return None,
                 };
                 let chars = wa.saturating_add(wb);
@@ -6343,26 +6512,6 @@ impl<'a> P<'a> {
                 .map(|(it, k)| if k == common { it.clone() } else { Val::Cast(to, Box::new(it.clone())) })
                 .collect(),
         )
-    }
-
-    /// The descriptor a CASE / IIF / NULLIF casts its branches to, and
-    /// an IN list's common item type. Measured on 2196:
-    /// - exact numerics: the WIDEST dtype (short < long < int64 < int128)
-    ///   with the SMALLEST scale - N INTEGER beside R NUMERIC(9,2) is long
-    ///   scale -2, beside a BIGINT int64, beside 2.5 int64 scale -1 (the
-    ///   decimal literal being an int64 inside DSQL), I128 beside 1.5
-    ///   int128 scale -1;
-    /// - DOUBLE beside anything numeric is DOUBLE; FLOAT beside a short,
-    ///   long or FLOAT stays FLOAT (wider exacts beside a FLOAT: unmeasured,
-    ///   refused);
-    /// - texts: VARYING if any is, the length the LONGEST in characters,
-    ///   the set the one non-NONE set among them (CH CHAR(5) NONE beside U
-    ///   VARCHAR(10) UTF8 is varying 10 chars UTF8); two different real
-    ///   sets refuse;
-    /// - a temporal or BOOLEAN only beside its own kind (DATE beside
-    ///   TIMESTAMP is the engine's -804); text beside a number: refused.
-    fn unify_branches(&self, branches: &[&Val]) -> Option<Dsc> {
-        self.unify_branches_typed(branches, Self::branch_dsc)
     }
 
     /// [P::unify_branches] with the operand typer as an argument:
@@ -7438,9 +7587,7 @@ impl<'a> P<'a> {
         }
         // a BOOLEAN value standing alone is a condition: the engine reads
         // `B` as `B = TRUE` (measured on 2182: COMPUTED BY (B AND C)
-        // stores eql B true, eql C true). A bare TRUE / FALSE literal is
-        // not taken: its stored shape is unmeasured (`JOIN .. ON TRUE`
-        // stays refused)
+        // stores eql B true, eql C true), a bare TRUE / FALSE too
         if self.is_boolean(&left) {
             return Some(Bool::Cmp(CmpOp::Eql, left, Val::Bool(true)));
         }
@@ -7450,7 +7597,7 @@ impl<'a> P<'a> {
     /// Is it a BOOLEAN by its declared type, a condition by itself?
     fn is_boolean(&self, v: &Val) -> bool {
         match v {
-            Val::BoolVal(_) => true,
+            Val::BoolVal(_) | Val::Bool(_) => true,
             // (a CHECK's own column, a domain's VALUE: the type its compile was given)
             Val::Field(c, n) => matches!(self.field_dsc(*c, n).or_else(|| typing_of(v)), Some(Dsc::Boolean)),
             Val::Fid(0, 0) => matches!(typing_of(v), Some(Dsc::Boolean)),
@@ -8066,7 +8213,15 @@ fn emit_val_node(out: &mut Vec<u8>, v: &Val) {
         }
         Val::DoubleLit(text) => {
             out.push(blr::LITERAL);
-            out.push(27); // blr_double: a counted string, the spelling
+            // blr_double: a counted string, the spelling
+            out.push(if literal_is_decimal(text) { 25 } else { 27 });
+            out.extend_from_slice(&(text.len() as u16).to_le_bytes());
+            out.extend_from_slice(text.as_bytes());
+        }
+        Val::Int128Lit(text, scale) => {
+            out.push(blr::LITERAL);
+            out.push(26);
+            out.push(*scale as u8);
             out.extend_from_slice(&(text.len() as u16).to_le_bytes());
             out.extend_from_slice(text.as_bytes());
         }
@@ -8364,162 +8519,6 @@ fn emit_join_chain(out: &mut Vec<u8>, first: &Stream, ctx: u8, joins: &[(u8, Str
     emit_from_items(out, first, ctx, joins, emit_stream);
 }
 
-/// The recursion tower: a wrapper rse whose stream is blr_recurse
-/// - context, the SECONDARY recursive context byte, branch count -
-/// then the anchor branch (a real rse + map, the cte name riding
-/// the relation2 alias) and the STREAM-LESS recursive branch (rse
-/// 0, its boolean over fids, map); no terminator of its own - the
-/// wrapper's END closes it, the caller's END the enclosing rse
-/// (probed).
-fn emit_rec_tower(out: &mut Vec<u8>, rc: &RecCte) {
-    out.push(blr::RSE);
-    out.push(1);
-    out.push(0xB9); // blr_recurse
-    out.push(rc.ctx);
-    out.push(rc.secondary);
-    out.push(2);
-    // anchor
-    out.push(blr::RSE);
-    out.push(1);
-    if is_system_relation(&rc.anchor_table) {
-        emit_relation3(out, &rc.anchor_table);
-    } else {
-        out.push(0x92); // blr_relation2
-        out.put_name(&rc.anchor_table);
-    }
-    out.put_name(&rc.anchor_alias);
-    out.push(rc.anchor_ctx);
-    if let Some(v) = &rc.anchor_first {
-        out.push(blr::FIRST);
-        emit_val(out, v);
-    }
-    if let Some(v) = &rc.anchor_skip {
-        out.push(blr::SKIP);
-        emit_val(out, v);
-    }
-    if let Some(b) = &rc.anchor_wher {
-        out.push(blr::BOOLEAN);
-        emit_bool(out, b);
-    }
-    if rc.anchor_distinct {
-        out.push(blr::PROJECT);
-        out.push(rc.anchor_items.len() as u8);
-        for (item, _) in &rc.anchor_items {
-            emit_val(out, item);
-        }
-    }
-    out.push(blr::END);
-    out.push(0x4D); // blr_map
-    out.extend_from_slice(&(rc.anchor_items.len() as u16).to_le_bytes());
-    for (i, (item, cast)) in rc.anchor_items.iter().enumerate() {
-        out.extend_from_slice(&(i as u16).to_le_bytes());
-        if *cast {
-            // this COLUMN's recursive item is integer arithmetic: it
-            // types int64 and the anchor field casts (per-column
-            // unification, probed)
-            out.push(0x83); // blr_cast
-            out.push(0x10); // blr_int64
-            out.push(0);
-        }
-        emit_val(out, item);
-    }
-    // the recursive branch: ZERO streams
-    out.push(blr::RSE);
-    out.push(0);
-    if let Some(v) = &rc.rec_first {
-        out.push(blr::FIRST);
-        emit_val(out, v);
-    }
-    if let Some(v) = &rc.rec_skip {
-        out.push(blr::SKIP);
-        emit_val(out, v);
-    }
-    if let Some(b) = &rc.rec_wher {
-        out.push(blr::BOOLEAN);
-        emit_bool(out, b);
-    }
-    out.push(blr::END);
-    out.push(0x4D);
-    out.extend_from_slice(&(rc.rec_items.len() as u16).to_le_bytes());
-    for (i, item) in rc.rec_items.iter().enumerate() {
-        out.extend_from_slice(&(i as u16).to_le_bytes());
-        emit_val(out, item);
-    }
-    out.push(blr::END); // the wrapper rse's end
-}
-
-/// A duplicate tower (slice 52): the same anchor/member rebound
-/// to another triple - each tower reads its OWN contexts
-/// (measured T1+). The first tower emits as parsed.
-fn emit_rec_tower_at(out: &mut Vec<u8>, rc: &RecCte, to: (u8, u8, u8)) {
-    if to == (rc.secondary, rc.ctx, rc.anchor_ctx) {
-        emit_rec_tower(out, rc);
-        return;
-    }
-    let (sec, ctx, actx) = (rc.secondary, rc.ctx, rc.anchor_ctx);
-    let mut dup = rc.clone();
-    dup.secondary = to.0;
-    dup.ctx = to.1;
-    dup.anchor_ctx = to.2;
-    dup.anchor_wher = rc
-        .anchor_wher
-        .as_ref()
-        .map(|b| remap_rec_bool(b, sec, ctx, actx, to));
-    dup.anchor_first = rc
-        .anchor_first
-        .as_ref()
-        .map(|v| remap_rec_val(v, sec, ctx, actx, to));
-    dup.anchor_skip = rc
-        .anchor_skip
-        .as_ref()
-        .map(|v| remap_rec_val(v, sec, ctx, actx, to));
-    dup.anchor_items = rc
-        .anchor_items
-        .iter()
-        .map(|(v, c)| (remap_rec_val(v, sec, ctx, actx, to), *c))
-        .collect();
-    dup.rec_wher = rc
-        .rec_wher
-        .as_ref()
-        .map(|b| remap_rec_bool(b, sec, ctx, actx, to));
-    dup.rec_first = rc
-        .rec_first
-        .as_ref()
-        .map(|v| remap_rec_val(v, sec, ctx, actx, to));
-    dup.rec_skip = rc
-        .rec_skip
-        .as_ref()
-        .map(|v| remap_rec_val(v, sec, ctx, actx, to));
-    dup.rec_items = rc
-        .rec_items
-        .iter()
-        .map(|v| remap_rec_val(v, sec, ctx, actx, to))
-        .collect();
-    emit_rec_tower(out, &dup);
-}
-
-/// The FROM streams over a recursion (slice 51): a flat comma list
-/// or the left-nested JOIN chain, the tower standing in the cte's
-/// slot - the general [emit_join_chain] shape (measured J1-J17).
-/// Twins and more stand a tower per cte slot (slice 52).
-fn emit_rec_join_streams(
-    out: &mut Vec<u8>,
-    rc: &RecCte,
-    first: &Stream,
-    ctx: u8,
-    joins: &[(u8, Stream, u8, Bool)],
-) {
-    let mut slot = 0usize;
-    emit_from_items(out, first, ctx, joins, |out, st, c| {
-        if let Some(j) = rc.cte_slots.iter().position(|&s| s == slot) {
-            emit_rec_tower_at(out, rc, rc.towers[j]);
-        } else {
-            emit_stream(out, st, c);
-        }
-        slot += 1;
-    });
-}
-
 /// The window list after a blr_window's source rse: the count, then each
 /// window - blr_partition_by (or the v4 framed verb) with its keys, the
 /// remapped keys, the sort and the map.
@@ -8601,6 +8600,8 @@ fn emit_derived_inner_stream(
     outer: Option<&str>,
     ctx: u8,
 ) {
+    let outer = &trees::under_names(outer);
+    let outer = outer.as_deref();
     // a SYSTEM relation inside takes blr_relation3 (schema SYSTEM) with
     // the alias slot always present, and the qualified alias text names
     // SYSTEM (measured: `"Q" "SYSTEM"."RDB$DATABASE"`)
@@ -8649,6 +8650,7 @@ fn emit_derived_inner_stream(
 /// `"Z" "P"` with an alias inside).
 fn emit_derived_procedure(out: &mut Vec<u8>, name: &str, args: &[Val], inner_alias: Option<&str>, outer: Option<&str>, ctx: u8) {
     let own = inner_alias.map(|a| format!("\"{a}\""));
+    let outer = &trees::under_names(outer);
     let text = match (outer, own) {
         (None, own) => own,
         (Some(z), Some(own)) => Some(format!("\"{z}\" {own}")),
@@ -8787,6 +8789,15 @@ fn emit_sub_sort(out: &mut Vec<u8>, sub: &SubQ) {
 }
 
 fn emit_stream(out: &mut Vec<u8>, st: &Stream, ctx: u8) {
+    if let Some(Derived { tree: Some(t), .. }) = st.derived.as_deref() {
+        return trees::emit_tree(out, t, st.alias.as_deref(), st.cur.as_deref());
+    }
+    // (under the names of the derived tables around it)
+    if st.derived.is_none() && st.cur.is_none() && trees::inside_derived() {
+        let named = Stream { cur: trees::under_names(None), ..st.clone() };
+        return emit_stream(out, &named, ctx);
+    }
+
     // a selectable procedure source (measured, ALL_LANGS): blr_procedure,
     // the counted name, the context, a u16 input count, the inputs
     if let (Some(args), Some((column, dtype, scale))) = (&st.proc_args, &st.series) {
@@ -8888,7 +8899,7 @@ fn emit_stream(out: &mut Vec<u8>, st: &Stream, ctx: u8) {
             for (table, bctx, wher, cols, bfirst, bskip, bproj) in &u.branches {
                 out.push(blr::RSE);
                 out.push(1);
-                match &st.alias {
+                match &trees::under_names(st.alias.as_deref()) {
                     None => {
                         out.push(0x4A); // blr_relation
                         out.put_name(&table);
@@ -9139,7 +9150,6 @@ pub fn compile_view_aggregate(sql: &str, ncols: usize) -> Option<(Vec<u8>, Vec<V
         || !fs.sort.is_empty()
         || fs.cursor.is_some()
         || fs.lock
-        || fs.recurse.is_some()
     {
         return None;
     }
@@ -9161,7 +9171,7 @@ fn view_column(v: &Val) -> Vec<u8> {
 pub fn compile_view_union(sql: &str, ncols: usize) -> Option<Vec<u8>> {
     let fs = view_statement(sql, ncols)?;
     fs.union_.as_ref()?;
-    if fs.cursor.is_some() || fs.lock || fs.recurse.is_some() {
+    if fs.cursor.is_some() || fs.lock {
         return None;
     }
     let mut out = vec![blr::VERSION5];
@@ -9177,7 +9187,7 @@ pub fn compile_view_union(sql: &str, ncols: usize) -> Option<Vec<u8>> {
 #[allow(clippy::type_complexity)]
 pub fn compile_view_statement(sql: &str, ncols: usize) -> Option<(Vec<u8>, Vec<Option<Vec<u8>>>)> {
     let fs = view_statement(sql, ncols)?;
-    if fs.cursor.is_some() || fs.lock || fs.union_.is_some() || fs.recurse.is_some() {
+    if fs.cursor.is_some() || fs.lock || fs.union_.is_some() {
         return None;
     }
     let mut out = vec![blr::VERSION5];
@@ -9234,6 +9244,11 @@ fn view_statement(sql: &str, ncols: usize) -> Option<ForSel> {
         union_branch: false,
         cursor_src: None,
         cursor_columns: Vec::new(),
+            item_names: Vec::new(),
+            more: &recursive_members(&toks),
+            itself: None,
+            open_ctes: Vec::new(),
+            fid_types: Default::default(),
         var_dscs: Default::default(),
         no_bare: false,
         written: None,
@@ -9251,8 +9266,6 @@ fn view_statement(sql: &str, ncols: usize) -> Option<ForSel> {
             pending_loop_label: None,
         proc: None,
         agg_fid_ctx: 1,
-        rec_fid_ctxs: Vec::new(),
-        rec_col_dsc: Vec::new(),
         domain_value: false,
         cursors: Vec::new(),
         cursor_decls: Vec::new(),
@@ -9272,6 +9285,10 @@ fn view_statement(sql: &str, ncols: usize) -> Option<ForSel> {
         sub_procs: Vec::new(),
         sub_funcs: Vec::new(),
     };
+    if p.kw("WITH") {
+        let _ = p.kw("RECURSIVE");
+        p.parse_cte()?;
+    }
     if !p.kw("SELECT") {
         return None;
     }
@@ -9279,7 +9296,7 @@ fn view_statement(sql: &str, ncols: usize) -> Option<ForSel> {
     let TrigStmt::ForSel(fs) = p.select_stmt(true)? else {
         return None;
     };
-    if p.i != p.t.len() {
+    if p.i != p.t.len() || p.ctes.iter().any(|c| !c.4) {
         return None;
     }
     (fs.col_vals.len() == ncols).then_some(*fs)
@@ -9305,6 +9322,11 @@ pub fn compile_view_columns(sql: &str) -> Option<Vec<Option<Vec<u8>>>> {
         union_branch: false,
         cursor_src: None,
         cursor_columns: Vec::new(),
+            item_names: Vec::new(),
+            more: &recursive_members(&toks),
+            itself: None,
+            open_ctes: Vec::new(),
+            fid_types: Default::default(),
         var_dscs: Default::default(),
         no_bare: false,
         written: None,
@@ -9322,8 +9344,6 @@ pub fn compile_view_columns(sql: &str) -> Option<Vec<Option<Vec<u8>>>> {
             pending_loop_label: None,
         proc: None,
         agg_fid_ctx: 1,
-        rec_fid_ctxs: Vec::new(),
-        rec_col_dsc: Vec::new(),
         domain_value: false,
         cursors: Vec::new(),
         cursor_decls: Vec::new(),
@@ -9452,7 +9472,7 @@ pub fn compile_view_columns(sql: &str) -> Option<Vec<Option<Vec<u8>>>> {
         let context = e - a == 1
             && matches!(
                 &v,
-                Some(Val::CurrentDate | Val::CurrentTime | Val::CurrentTimestamp | Val::ClockPrec(..) | Val::UserName | Val::CurrentRole)
+                Some(Val::CurrentDate | Val::CurrentTime | Val::CurrentTimestamp | Val::ClockPrec(..) | Val::UserName | Val::CurrentRole | Val::Bool(_))
             );
         // ...but a DERIVED table's column is an expression of the view, its
         // value folded through the derived table (measured on 2182: `X.A`
@@ -9541,6 +9561,11 @@ pub fn compile_view_check(sql: &str, columns: &[(String, String)], star: bool) -
         union_branch: false,
         cursor_src: None,
         cursor_columns: Vec::new(),
+            item_names: Vec::new(),
+            more: &recursive_members(&toks),
+            itself: None,
+            open_ctes: Vec::new(),
+            fid_types: Default::default(),
         var_dscs: Default::default(),
         no_bare: false,
         written: None,
@@ -9558,8 +9583,6 @@ pub fn compile_view_check(sql: &str, columns: &[(String, String)], star: bool) -
             pending_loop_label: None,
         proc: None,
         agg_fid_ctx: 1,
-        rec_fid_ctxs: Vec::new(),
-        rec_col_dsc: Vec::new(),
         domain_value: false,
         cursors: Vec::new(),
         cursor_decls: Vec::new(),
@@ -9658,6 +9681,11 @@ fn compile_view_select_inner(sql: &str) -> Option<Vec<u8>> {
         union_branch: false,
         cursor_src: None,
         cursor_columns: Vec::new(),
+            item_names: Vec::new(),
+            more: &recursive_members(&toks),
+            itself: None,
+            open_ctes: Vec::new(),
+            fid_types: Default::default(),
         var_dscs: Default::default(),
         no_bare: false,
         written: None,
@@ -9675,8 +9703,6 @@ fn compile_view_select_inner(sql: &str) -> Option<Vec<u8>> {
             pending_loop_label: None,
         proc: None,
         agg_fid_ctx: 1,
-        rec_fid_ctxs: Vec::new(),
-        rec_col_dsc: Vec::new(),
         domain_value: false,
         cursors: Vec::new(),
         cursor_decls: Vec::new(),
@@ -11146,6 +11172,7 @@ fn held_as_is(v: &Val) -> bool {
             | Val::Int64(_)
             | Val::Dec(..)
             | Val::DoubleLit(_)
+        | Val::Int128Lit(..)
             | Val::Str(_)
             | Val::Bytes(_)
             | Val::TemporalLit(_)
@@ -11545,6 +11572,7 @@ fn within_direct_arg(v: &Val) -> bool {
         | Val::Dec(..)
         | Val::Str(_)
         | Val::DoubleLit(_)
+        | Val::Int128Lit(..)
         | Val::Bool(_)
         | Val::TemporalLit(_)
         | Val::Null
@@ -11782,6 +11810,7 @@ fn is_leaf_val(v: &Val) -> bool {
             | Val::InParam(_)
             | Val::LocalVar(_)
             | Val::DoubleLit(_)
+        | Val::Int128Lit(..)
             | Val::Bytes(_)
             | Val::Bool(_)
             | Val::TemporalLit(_)
@@ -12061,8 +12090,8 @@ fn map_bool_to_fids(map: &[MapEntry], b: Bool, fid_ctx: u8) -> Option<Bool> {
             map_val_to_fid(map, &left, fid_ctx)?,
             map_plain_subq(map, &sub, fid_ctx)?,
         ),
-        // LIKE / IN-lists over aggregate output: unprobed
-        _ => return None,
+        // LIKE, IN-lists and the rest: their operands over the map
+        other => map_bool_children(&other, &mut |v| map_val_to_fid(map, v, fid_ctx))?,
     })
 }
 
@@ -12239,854 +12268,6 @@ fn map_plain_subq_bool(map: &[MapEntry], b: &Bool, fid_ctx: u8) -> Option<Bool> 
     })
 }
 
-/// collect_group_fields over RECURSE fids: the aggregate path over a
-/// recursive cte reads fid(recurse ctx, slot) where a table's reads
-/// fields - same descent, Fid leaves (slice 50, measured G4/G10/G31)
-/// One FROM item over a recursion (slice 51): the cte reference
-/// or a plain table, each with its [AS] alias.
-struct RecFromItem {
-    cte: bool,
-    name: String,
-    alias: Option<String>,
-}
-
-/// One join step after the first FROM item: the join type (0/1/2/3
-/// like the general path, JOIN_COMMA for a comma) and the USING
-/// columns when the step joins with USING instead of ON.
-struct RecJoinStep {
-    jt: u8,
-    using: Option<Vec<String>>,
-}
-
-/// The outer select's FROM clause over a recursion, scanned ahead
-/// so the table streams take their contexts in FROM order - the
-/// tower's triple sits wherever the cte reference sits (measured
-/// J1/J2: cte-first binds 0/1/2, table-first 1/2/3).
-struct RecFromPlan {
-    items: Vec<RecFromItem>,
-    joins: Vec<RecJoinStep>,
-}
-
-/// A pure [AS] alias peek: what [P::rec_alias] consumes, as a
-/// lookahead - (refusal, next index). The FROM scan and the FROM
-/// walk share it, so a FROM the scan plans is one the walk parses.
-fn rec_alias_at(t: &[Tok], j: usize) -> (Option<Option<String>>, usize) {
-    if matches!(t.get(j), Some(Tok::Ident(a)) if a == "AS") {
-        let Some(Tok::Ident(a)) = t.get(j + 1) else {
-            return (None, j + 1);
-        };
-        if is_keyword(a) || matches!(a.as_str(), "OVER" | "TO" | "ROW") {
-            return (None, j + 1);
-        }
-        (Some(Some(a.clone())), j + 2)
-    } else if let Some(Tok::Ident(a)) = t.get(j) {
-        if is_keyword(a) || matches!(a.as_str(), "OVER" | "TO" | "ROW") {
-            (Some(None), j)
-        } else {
-            (Some(Some(a.clone())), j + 1)
-        }
-    } else {
-        (Some(None), j)
-    }
-}
-
-/// One FROM item at a lookahead index: the cte reference or a plain
-/// `TABLE [[AS] alias]` - a derived table, procedure call or
-/// subquery refuses (slice 51, measured J48).
-fn rec_from_item_at(t: &[Tok], j: usize, cte: &str) -> Option<(RecFromItem, usize)> {
-    let Tok::Ident(name) = t.get(j)? else {
-        return None;
-    };
-    if is_keyword(name) {
-        return None;
-    }
-    let (alias, next) = rec_alias_at(t, j + 1);
-    Some((
-        RecFromItem {
-            cte: name.as_str() == cte,
-            name: name.clone(),
-            alias: alias?,
-        },
-        next,
-    ))
-}
-
-/// Scan the outer select's FROM clause ahead, from the cte name:
-/// past the cte body's parens and the select list to the depth-0
-/// FROM, then the items and join steps - ON bodies skipped
-/// depth-aware, USING columns recorded. None whenever the FROM is
-/// not exactly servable: no cte reference, CROSS or NATURAL (the
-/// general path's shared gaps - J14/J16/J26), a DUPLICATE explicit
-/// alias (the engine's -204/42702 at bind - T17/T34/T38), a bare cte
-/// reference beside an explicit alias spelling the cte name (the
-/// engine's -204 at bind - F2/F3/G1; the alias alone may spell it -
-/// T35/T37 store), or an item
-/// exposing the cte name with a cte reference after it (the
-/// engine's -204 - only the last item may expose it, T15-T39).
-/// A comma mixed with an explicit JOIN scans but refuses in the
-/// walk, like the general path (measured J47).
-fn rec_from_plan(t: &[Tok], mut j: usize, cte: &str) -> Option<RecFromPlan> {
-    if !matches!(t.get(j), Some(Tok::Ident(w)) if w.as_str() == cte) {
-        return None;
-    }
-    j += 1;
-    if !matches!(t.get(j), Some(Tok::Ident(w)) if w == "AS") {
-        return None;
-    }
-    j += 1;
-    if !matches!(t.get(j), Some(Tok::LParen)) {
-        return None;
-    }
-    j += 1;
-    let mut depth = 1i32;
-    while depth > 0 {
-        match t.get(j)? {
-            Tok::LParen => depth += 1,
-            Tok::RParen => depth -= 1,
-            _ => {}
-        }
-        j += 1;
-    }
-    if !matches!(t.get(j), Some(Tok::Ident(w)) if w == "SELECT") {
-        return None;
-    }
-    j += 1;
-    // the select list to the depth-0 FROM (a subquery's or
-    // EXTRACT's FROM sits deeper)
-    let mut depth = 0i32;
-    loop {
-        match t.get(j)? {
-            Tok::LParen => depth += 1,
-            Tok::RParen => {
-                depth -= 1;
-                if depth < 0 {
-                    return None;
-                }
-            }
-            Tok::Ident(w) if depth == 0 && w == "FROM" => {
-                j += 1;
-                break;
-            }
-            Tok::Semi => return None,
-            _ => {}
-        }
-        j += 1;
-    }
-    let (first, next) = rec_from_item_at(t, j, cte)?;
-    j = next;
-    let mut plan = RecFromPlan {
-        items: vec![first],
-        joins: Vec::new(),
-    };
-    loop {
-        if matches!(t.get(j), Some(Tok::Comma)) {
-            j += 1;
-            let (it, next) = rec_from_item_at(t, j, cte)?;
-            j = next;
-            plan.items.push(it);
-            plan.joins.push(RecJoinStep {
-                jt: JOIN_COMMA,
-                using: None,
-            });
-            continue;
-        }
-        let jt = if matches!(t.get(j), Some(Tok::Ident(w)) if w == "INNER") {
-            j += 1;
-            if !matches!(t.get(j), Some(Tok::Ident(w)) if w == "JOIN") {
-                return None;
-            }
-            j += 1;
-            0u8
-        } else if matches!(t.get(j), Some(Tok::Ident(w)) if w == "JOIN") {
-            j += 1;
-            0u8
-        } else if matches!(t.get(j), Some(Tok::Ident(w)) if w == "LEFT") {
-            j += 1;
-            if matches!(t.get(j), Some(Tok::Ident(w)) if w == "OUTER") {
-                j += 1;
-            }
-            if !matches!(t.get(j), Some(Tok::Ident(w)) if w == "JOIN") {
-                return None;
-            }
-            j += 1;
-            1u8
-        } else if matches!(t.get(j), Some(Tok::Ident(w)) if w == "RIGHT") {
-            j += 1;
-            if matches!(t.get(j), Some(Tok::Ident(w)) if w == "OUTER") {
-                j += 1;
-            }
-            if !matches!(t.get(j), Some(Tok::Ident(w)) if w == "JOIN") {
-                return None;
-            }
-            j += 1;
-            2u8
-        } else if matches!(t.get(j), Some(Tok::Ident(w)) if w == "FULL") {
-            j += 1;
-            if matches!(t.get(j), Some(Tok::Ident(w)) if w == "OUTER") {
-                j += 1;
-            }
-            if !matches!(t.get(j), Some(Tok::Ident(w)) if w == "JOIN") {
-                return None;
-            }
-            j += 1;
-            3u8
-        } else {
-            break;
-        };
-        let (it, next) = rec_from_item_at(t, j, cte)?;
-        j = next;
-        let using = if matches!(t.get(j), Some(Tok::Ident(w)) if w == "USING") {
-            j += 1;
-            if !matches!(t.get(j), Some(Tok::LParen)) {
-                return None;
-            }
-            j += 1;
-            let mut cols = Vec::new();
-            loop {
-                let Some(Tok::Ident(c)) = t.get(j) else {
-                    return None;
-                };
-                cols.push(c.clone());
-                j += 1;
-                if matches!(t.get(j), Some(Tok::Comma)) {
-                    j += 1;
-                    continue;
-                }
-                break;
-            }
-            if cols.is_empty() || !matches!(t.get(j), Some(Tok::RParen)) {
-                return None;
-            }
-            j += 1;
-            Some(cols)
-        } else if matches!(t.get(j), Some(Tok::Ident(w)) if w == "ON") {
-            j += 1;
-            // the ON body to its depth-0 terminator: a clause, the
-            // next join step, or the statement's end
-            let mut depth = 0i32;
-            loop {
-                match t.get(j)? {
-                    Tok::LParen => depth += 1,
-                    Tok::RParen => {
-                        if depth == 0 {
-                            break;
-                        }
-                        depth -= 1;
-                    }
-                    Tok::Comma if depth == 0 => break,
-                    Tok::Semi => return None,
-                    Tok::Ident(w)
-                        if depth == 0
-                            && matches!(
-                                w.as_str(),
-                                "WHERE" | "GROUP" | "ORDER" | "HAVING" | "OFFSET" | "FETCH"
-                                    | "ROWS" | "INTO" | "DO" | "UNION" | "JOIN" | "INNER"
-                                    | "LEFT" | "RIGHT" | "FULL" | "CROSS" | "NATURAL"
-                            ) =>
-                    {
-                        break;
-                    }
-                    _ => {}
-                }
-                j += 1;
-            }
-            None
-        } else {
-            return None;
-        };
-        plan.items.push(it);
-        plan.joins.push(RecJoinStep { jt, using });
-    }
-    // at least one cte reference (none is not this path); twins
-    // and more stand a tower per reference (slice 52, measured
-    // T1-T39)
-    if !plan.items.iter().any(|it| it.cte) {
-        return None;
-    }
-    // the exposure laws (slice 52): EXPLICIT aliases run distinct
-    // (the engine's -204/42702 at bind - T17/T34/T38), while bare
-    // table names duplicate freely (ambiguity surfaces at use, where
-    // a two-hit qualifier refuses - measured B2), and the cte name
-    // surfaces only with no cte reference after it (the engine's
-    // -204 - a bare non-last reference, an AS-cte alias before the
-    // end, a table aliased to the cte name ahead of one)
-    let mut aliases: Vec<&str> = Vec::new();
-    for (i, it) in plan.items.iter().enumerate() {
-        if let Some(a) = &it.alias {
-            if aliases.contains(&a.as_str()) {
-                return None;
-            }
-            aliases.push(a);
-        }
-        let exposed = it.alias.as_deref().unwrap_or(&it.name);
-        if exposed == cte && plan.items[i + 1..].iter().any(|x| x.cte) {
-            return None;
-        }
-    }
-    // a bare reference exposes the cte name, so an explicit alias
-    // spelling it duplicates at bind (slice 52, measured F2/F3/G1)
-    let bare = plan.items.iter().any(|it| it.cte && it.alias.is_none());
-    if bare && plan.items.iter().any(|it| it.alias.as_deref() == Some(cte)) {
-        return None;
-    }
-    Some(plan)
-}
-
-/// Rebind a tower value to another tower's triple (slice 52):
-/// duplicate towers read their OWN contexts, so Fid/Field contexts
-/// map (secondary, recurse, anchor) to the target triple. Tower
-/// values only ever hold Fid/Field/Int/Add/Sub (rec_val/rec_bool)
-/// and ctx-less limit operands (limit_operand) - anything else
-/// passes through; a future slice extending tower parsing extends
-/// this too.
-fn remap_rec_val(v: &Val, sec: u8, ctx: u8, actx: u8, to: (u8, u8, u8)) -> Val {
-    let map = |c: u8| {
-        if c == sec {
-            to.0
-        } else if c == ctx {
-            to.1
-        } else if c == actx {
-            to.2
-        } else {
-            c
-        }
-    };
-    match v {
-        Val::Fid(c, s) => Val::Fid(map(*c), *s),
-        Val::Field(c, n) => Val::Field(map(*c), n.clone()),
-        Val::Add(a, b) => Val::Add(
-            Box::new(remap_rec_val(a, sec, ctx, actx, to)),
-            Box::new(remap_rec_val(b, sec, ctx, actx, to)),
-        ),
-        Val::Sub(a, b) => Val::Sub(
-            Box::new(remap_rec_val(a, sec, ctx, actx, to)),
-            Box::new(remap_rec_val(b, sec, ctx, actx, to)),
-        ),
-        _ => v.clone(),
-    }
-}
-
-/// Rebind a tower boolean to another tower's triple (slice 52 -
-/// same closed set as [remap_rec_val]).
-fn remap_rec_bool(b: &Bool, sec: u8, ctx: u8, actx: u8, to: (u8, u8, u8)) -> Bool {
-    match b {
-        Bool::Cmp(op, l, r) => Bool::Cmp(
-            *op,
-            remap_rec_val(l, sec, ctx, actx, to),
-            remap_rec_val(r, sec, ctx, actx, to),
-        ),
-        _ => b.clone(),
-    }
-}
-
-/// One cte reference's derived scope (slice 52): it answers to
-/// the reference's alias (or the cte name when bare - legal only
-/// last), its columns that tower's recurse fids.
-fn rec_scope_stream(
-    in_sub: bool,
-    cte: &str,
-    alias: Option<String>,
-    acols: &[String],
-    ctx: u8,
-) -> Stream {
-    Stream {
-        name: cte.to_string(),
-        alias: Some(alias.unwrap_or_else(|| cte.to_string())),
-        using: Vec::new(), inner: false,
-        proc_args: None,
-        series: None,
-        derived: Some(Box::new(Derived {
-            wher: None,
-            cols: acols
-                .iter()
-                .enumerate()
-                .map(|(s, c)| (c.clone(), DCol::Fid(Val::Fid(ctx, s as u16))))
-                .collect(),
-            inner_alias: None,
-            proc_args: None,
-            first: None,
-            skip: None,
-            sort: Vec::new(),
-            project: None,
-            agg: None,
-            wins: Vec::new(),
-            union: None,
-            joins: Vec::new(),
-        })),
-        sub: in_sub,
-        cur: None,
-    }
-}
-
-/// A plain-table FROM stream pre-pushed from the FROM plan (slice 51)
-fn rec_table_stream(name: &str, alias: Option<String>, in_sub: bool) -> Stream {
-    Stream {
-        name: name.to_string(),
-        alias,
-        using: Vec::new(), inner: false,
-        proc_args: None,
-        series: None,
-        derived: None,
-        sub: in_sub,
-        cur: None,
-    }
-}
-
-fn collect_rec_group_fields(k: &Val, out: &mut Vec<Val>) {
-    match k {
-        Val::Fid(..) | Val::Field(..) => {
-            // a table field groups like a recurse fid (slice 51,
-            // measured J34/J35: the joined table's column as key)
-            if !out.contains(k) {
-                out.push(k.clone());
-            }
-        }
-        Val::Add(a, b)
-        | Val::Sub(a, b)
-        | Val::Mul(a, b)
-        | Val::Div(a, b)
-        | Val::Concat(a, b) => {
-            collect_rec_group_fields(a, out);
-            collect_rec_group_fields(b, out);
-        }
-        Val::AtTz(x, z) => {
-            collect_rec_group_fields(x, out);
-            if let Some(zz) = z {
-                collect_rec_group_fields(zz, out);
-            }
-        }
-        Val::Neg(a) => collect_rec_group_fields(a, out),
-        Val::Upper(a) | Val::Lower(a) => collect_rec_group_fields(a, out),
-        Val::StrLen(_, a) | Val::Extract(_, a) => collect_rec_group_fields(a, out),
-        Val::Substring(a, b, c) => {
-            collect_rec_group_fields(a, out);
-            collect_rec_group_fields(b, out);
-            collect_rec_group_fields(c, out);
-        }
-        Val::Trim(_, spec, src) => {
-            if let Some(s) = spec {
-                collect_rec_group_fields(s, out);
-            }
-            collect_rec_group_fields(src, out);
-        }
-        Val::Cast(_, a) | Val::ToNamed(_, a) => collect_rec_group_fields(a, out),
-        _ => {}
-    }
-}
-
-/// rebuild_over_keys over RECURSE fids: a recurse fid takes (or
-/// reuses) its key slot like a field does over a table - it must be
-/// a group field (slice 50, measured G4/G10/G31)
-fn rebuild_rec_keys(
-    map: &mut Vec<MapEntry>,
-    v: &Val,
-    gfields: &[Val],
-    fid_ctx: u8,
-) -> Option<Val> {
-    match v {
-        Val::Fid(..) | Val::Field(..) => {
-            if of_trigger_row(v) {
-                return Some(v.clone());
-            }
-            if !gfields.contains(v) {
-                return None;
-            }
-            let entry = MapEntry::Key(v.clone());
-            let slot = match map.iter().position(|e| *e == entry) {
-                Some(i) => i,
-                None => {
-                    map.push(entry);
-                    map.len() - 1
-                }
-            };
-            Some(Val::Fid(fid_ctx, slot as u16))
-        }
-        v if is_leaf_val(v) => Some(v.clone()),
-        _ => map_children(v, &mut |c| rebuild_rec_keys(map, c, gfields, fid_ctx)),
-    }
-}
-
-/// The provisional context expression-item aggregates take
-/// while the items parse (slice 53): the aggregate context is
-/// claimed after the FROM walk, so local markers read a context
-/// no stream reaches and renumber after
-const REC_PROV_CTX: u8 = u8::MAX;
-
-/// rebuild_agg_item over RECURSE fids: provisional markers
-/// translate through the item's local map as the select-order map
-/// rebuilds, recurse fids and table fields take key slots (group
-/// fields only) - the tree walk puts keys before the item's
-/// aggregates (slice 53, measured L15)
-fn rebuild_rec_expr(
-    map: &mut Vec<MapEntry>,
-    v: &Val,
-    gfields: &[Val],
-    fid_ctx: u8,
-    parse_entries: &[MapEntry],
-) -> Option<Val> {
-    match v {
-        Val::Fid(c, s) if *c == REC_PROV_CTX => {
-            let e = parse_entries.get(*s as usize)?.clone();
-            let slot = match map.iter().position(|x| *x == e) {
-                Some(i) => i,
-                None => {
-                    map.push(e);
-                    map.len() - 1
-                }
-            };
-            Some(Val::Fid(fid_ctx, slot as u16))
-        }
-        Val::Fid(..) | Val::Field(..) => {
-            if of_trigger_row(v) {
-                return Some(v.clone());
-            }
-            if !gfields.contains(v) {
-                return None;
-            }
-            let entry = MapEntry::Key(v.clone());
-            let slot = match map.iter().position(|e| *e == entry) {
-                Some(i) => i,
-                None => {
-                    map.push(entry);
-                    map.len() - 1
-                }
-            };
-            Some(Val::Fid(fid_ctx, slot as u16))
-        }
-        v if is_leaf_val(v) => Some(v.clone()),
-        _ => map_children(v, &mut |c| {
-            rebuild_rec_expr(map, c, gfields, fid_ctx, parse_entries)
-        }),
-    }
-}
-
-/// map_val_to_fid over RECURSE fids: a recurse fid reads its key
-/// slot - an unselected GROUP field takes a new slot after the
-/// items, at any depth (measured G28/G53/G60/G61) - and the
-/// aggregate's own fids pass through (slice 50, measured G6/G16/G17)
-fn map_rec_val_to_fid(
-    map: &mut Vec<MapEntry>,
-    gfields: &[Val],
-    v: &Val,
-    fid_ctx: u8,
-    rec_ctx: u8,
-) -> Option<Val> {
-    match v {
-        Val::Fid(c, _) if *c == rec_ctx => {
-            let entry = MapEntry::Key(v.clone());
-            let idx = match map.iter().position(|e| *e == entry) {
-                Some(i) => i,
-                None => {
-                    if of_trigger_row(v) {
-                        return Some(v.clone());
-                    }
-                    if !gfields.contains(v) {
-                        return None;
-                    }
-                    map.push(entry);
-                    map.len() - 1
-                }
-            };
-            Some(Val::Fid(fid_ctx, idx as u16))
-        }
-        Val::Field(..) => {
-            if of_trigger_row(v) {
-                return Some(v.clone());
-            }
-            let idx = map
-                .iter()
-                .position(|e| matches!(e, MapEntry::Key(k) if k == v))?;
-            Some(Val::Fid(fid_ctx, idx as u16))
-        }
-        Val::Fid(..)
-        | Val::Int(_)
-        | Val::Int64(_)
-        | Val::Dec(..)
-        | Val::Str(_)
-        | Val::Null
-        | Val::InParam(_)
-        | Val::LocalVar(_) => Some(v.clone()),
-        Val::ScalarSub(sub) => Some(Val::ScalarSub(Box::new(map_rec_subq(
-            map, gfields, sub, fid_ctx, rec_ctx,
-        )?))),
-        // a searched CASE in HAVING/ORDER: the condition maps as a
-        // boolean, the branches as values (slice 53, measured SL74;
-        // the simple CASE already rides map_children)
-        Val::ValueIf(cond, then, els) => Some(Val::ValueIf(
-            Box::new(map_rec_bool_to_fids(
-                map,
-                gfields,
-                (**cond).clone(),
-                fid_ctx,
-                rec_ctx,
-            )?),
-            Box::new(map_rec_val_to_fid(map, gfields, then, fid_ctx, rec_ctx)?),
-            Box::new(map_rec_val_to_fid(map, gfields, els, fid_ctx, rec_ctx)?),
-        )),
-        v if is_leaf_val(v) => Some(v.clone()),
-        _ => map_children(
-            v,
-            &mut |c| map_rec_val_to_fid(map, gfields, c, fid_ctx, rec_ctx),
-        ),
-    }
-}
-
-/// Rebuild a subquery inside HAVING/ORDER over the recursion (slice
-/// 53, measured L14): the subquery's own references stand (its
-/// scopes are self-contained - every context it claims sits above
-/// the aggregate's), outer references map exactly as HAVING-level
-/// ones do (recurse fids take gated key slots, outer table fields
-/// read existing ones). A derived table inside refuses: walking
-/// its whole body is a later slice (named gap)
-fn map_rec_subq(
-    map: &mut Vec<MapEntry>,
-    gfields: &[Val],
-    sub: &SubQ,
-    fid_ctx: u8,
-    rec_ctx: u8,
-) -> Option<SubQ> {
-    let mut s = sub.clone();
-    if s.stream.derived.is_some() {
-        return None;
-    }
-    if let Some(args) = &mut s.stream.proc_args {
-        let rebuilt: Option<Vec<Val>> = args
-            .iter()
-            .map(|a| map_rec_subq_val(map, gfields, a, fid_ctx, rec_ctx))
-            .collect();
-        *args = rebuilt?;
-    }
-    if !s.joins.is_empty() {
-        return None;
-    }
-    if let Some(w) = &mut s.wher {
-        *w = Box::new(map_rec_subq_bool(map, gfields, w, fid_ctx, rec_ctx)?);
-    }
-    if let Some(c) = &mut s.col {
-        *c = map_rec_subq_val(map, gfields, c, fid_ctx, rec_ctx)?;
-    }
-    if let Some(e) = &mut s.expr {
-        *e = map_rec_subq_val(map, gfields, e, fid_ctx, rec_ctx)?;
-    }
-    if let Some((_, arg, _)) = &mut s.agg {
-        if let Some(a) = arg {
-            *a = map_rec_subq_val(map, gfields, a, fid_ctx, rec_ctx)?;
-        }
-    }
-    for a in s.more.iter_mut().filter_map(|(_, a)| a.as_mut()) {
-        *a = map_rec_subq_val(map, gfields, a, fid_ctx, rec_ctx)?;
-    }
-    if let Some(u) = &mut s.union_ {
-        for (st, _, wher, item, f1, sk, raw) in &mut u.branches {
-            if st.derived.is_some() {
-                return None;
-            }
-            if let Some(args) = &mut st.proc_args {
-                let rebuilt: Option<Vec<Val>> = args
-                    .iter()
-                    .map(|a| map_rec_subq_val(map, gfields, a, fid_ctx, rec_ctx))
-                    .collect();
-                *args = rebuilt?;
-            }
-            if let Some(w) = wher {
-                *w = Box::new(map_rec_subq_bool(map, gfields, w, fid_ctx, rec_ctx)?);
-            }
-            *item = map_rec_subq_val(map, gfields, item, fid_ctx, rec_ctx)?;
-            for slot in [f1, sk, raw] {
-                if let Some(x) = slot {
-                    *x = map_rec_subq_val(map, gfields, x, fid_ctx, rec_ctx)?;
-                }
-            }
-        }
-    }
-    Some(s)
-}
-
-/// A value inside that subquery: inner references (field contexts
-/// at or above the aggregate's, fids of neither the recursion nor
-/// the aggregate) stand, everything else maps as HAVING-level
-fn map_rec_subq_val(
-    map: &mut Vec<MapEntry>,
-    gfields: &[Val],
-    v: &Val,
-    fid_ctx: u8,
-    rec_ctx: u8,
-) -> Option<Val> {
-    if let Val::Field(c, _) = v {
-        if *c >= fid_ctx {
-            return Some(v.clone());
-        }
-    }
-    if let Val::Fid(c, _) = v {
-        if *c != rec_ctx && *c != fid_ctx {
-            return Some(v.clone());
-        }
-    }
-    if matches!(v, Val::ScalarSub(_)) || is_leaf_val(v) {
-        return map_rec_val_to_fid(map, gfields, v, fid_ctx, rec_ctx);
-    }
-    if let Val::ValueIf(cond, then, els) = v {
-        return Some(Val::ValueIf(
-            Box::new(map_rec_subq_bool(map, gfields, cond, fid_ctx, rec_ctx)?),
-            Box::new(map_rec_subq_val(map, gfields, then, fid_ctx, rec_ctx)?),
-            Box::new(map_rec_subq_val(map, gfields, els, fid_ctx, rec_ctx)?),
-        ));
-    }
-    map_children(v, &mut |c| {
-        map_rec_subq_val(map, gfields, c, fid_ctx, rec_ctx)
-    })
-}
-
-/// A boolean inside that subquery: the map_bool_children walk with
-/// subqueries routing through the full rebuild (not the
-/// conditions-only map_subq_children - an outer reference in a
-/// nested select item maps too)
-fn map_rec_subq_bool(
-    map: &mut Vec<MapEntry>,
-    gfields: &[Val],
-    b: &Bool,
-    fid_ctx: u8,
-    rec_ctx: u8,
-) -> Option<Bool> {
-    let b2 = |x: Bool| Box::new(x);
-    Some(match b {
-        Bool::And(l, r) => Bool::And(
-            b2(map_rec_subq_bool(map, gfields, l, fid_ctx, rec_ctx)?),
-            b2(map_rec_subq_bool(map, gfields, r, fid_ctx, rec_ctx)?),
-        ),
-        Bool::Or(l, r) => Bool::Or(
-            b2(map_rec_subq_bool(map, gfields, l, fid_ctx, rec_ctx)?),
-            b2(map_rec_subq_bool(map, gfields, r, fid_ctx, rec_ctx)?),
-        ),
-        Bool::Not(x) => Bool::Not(b2(map_rec_subq_bool(map, gfields, x, fid_ctx, rec_ctx)?)),
-        Bool::Cmp(op, a, c) => Bool::Cmp(
-            *op,
-            map_rec_subq_val(map, gfields, a, fid_ctx, rec_ctx)?,
-            map_rec_subq_val(map, gfields, c, fid_ctx, rec_ctx)?,
-        ),
-        Bool::Like(a, c) => Bool::Like(
-            map_rec_subq_val(map, gfields, a, fid_ctx, rec_ctx)?,
-            map_rec_subq_val(map, gfields, c, fid_ctx, rec_ctx)?,
-        ),
-        Bool::Starting(a, c) => Bool::Starting(
-            map_rec_subq_val(map, gfields, a, fid_ctx, rec_ctx)?,
-            map_rec_subq_val(map, gfields, c, fid_ctx, rec_ctx)?,
-        ),
-        Bool::Equiv(a, c) => Bool::Equiv(
-            map_rec_subq_val(map, gfields, a, fid_ctx, rec_ctx)?,
-            map_rec_subq_val(map, gfields, c, fid_ctx, rec_ctx)?,
-        ),
-        Bool::Containing(a, c) => Bool::Containing(
-            map_rec_subq_val(map, gfields, a, fid_ctx, rec_ctx)?,
-            map_rec_subq_val(map, gfields, c, fid_ctx, rec_ctx)?,
-        ),
-        Bool::Similar(a, c, e) => {
-            let e = match e {
-                Some(x) => Some(map_rec_subq_val(map, gfields, x, fid_ctx, rec_ctx)?),
-                None => None,
-            };
-            Bool::Similar(
-                map_rec_subq_val(map, gfields, a, fid_ctx, rec_ctx)?,
-                map_rec_subq_val(map, gfields, c, fid_ctx, rec_ctx)?,
-                e,
-            )
-        }
-        Bool::AnsiLike(a, c, e) => Bool::AnsiLike(
-            map_rec_subq_val(map, gfields, a, fid_ctx, rec_ctx)?,
-            map_rec_subq_val(map, gfields, c, fid_ctx, rec_ctx)?,
-            map_rec_subq_val(map, gfields, e, fid_ctx, rec_ctx)?,
-        ),
-        Bool::Missing(x) => {
-            Bool::Missing(map_rec_subq_val(map, gfields, x, fid_ctx, rec_ctx)?)
-        }
-        Bool::Between(x, lo, hi) => Bool::Between(
-            map_rec_subq_val(map, gfields, x, fid_ctx, rec_ctx)?,
-            map_rec_subq_val(map, gfields, lo, fid_ctx, rec_ctx)?,
-            map_rec_subq_val(map, gfields, hi, fid_ctx, rec_ctx)?,
-        ),
-        Bool::InList(x, items) => Bool::InList(
-            map_rec_subq_val(map, gfields, x, fid_ctx, rec_ctx)?,
-            items
-                .iter()
-                .map(|i| map_rec_subq_val(map, gfields, i, fid_ctx, rec_ctx))
-                .collect::<Option<Vec<_>>>()?,
-        ),
-        Bool::Any(sub) => Bool::Any(map_rec_subq(map, gfields, sub, fid_ctx, rec_ctx)?),
-        Bool::Unique(sub) => Bool::Unique(map_rec_subq(map, gfields, sub, fid_ctx, rec_ctx)?),
-        Bool::AnsiAny(op, left, sub) => Bool::AnsiAny(
-            *op,
-            map_rec_subq_val(map, gfields, left, fid_ctx, rec_ctx)?,
-            map_rec_subq(map, gfields, sub, fid_ctx, rec_ctx)?,
-        ),
-        Bool::AnsiAll(op, left, sub) => Bool::AnsiAll(
-            *op,
-            map_rec_subq_val(map, gfields, left, fid_ctx, rec_ctx)?,
-            map_rec_subq(map, gfields, sub, fid_ctx, rec_ctx)?,
-        ),
-    })
-}
-
-fn map_rec_bool_to_fids(
-    map: &mut Vec<MapEntry>,
-    gfields: &[Val],
-    b: Bool,
-    fid_ctx: u8,
-    rec_ctx: u8,
-) -> Option<Bool> {
-    Some(match b {
-        Bool::And(l, r) => Bool::And(
-            Box::new(map_rec_bool_to_fids(map, gfields, *l, fid_ctx, rec_ctx)?),
-            Box::new(map_rec_bool_to_fids(map, gfields, *r, fid_ctx, rec_ctx)?),
-        ),
-        Bool::Or(l, r) => Bool::Or(
-            Box::new(map_rec_bool_to_fids(map, gfields, *l, fid_ctx, rec_ctx)?),
-            Box::new(map_rec_bool_to_fids(map, gfields, *r, fid_ctx, rec_ctx)?),
-        ),
-        Bool::Not(inner) => Bool::Not(Box::new(map_rec_bool_to_fids(
-            map, gfields, *inner, fid_ctx, rec_ctx,
-        )?)),
-        Bool::Cmp(op, a, c) => Bool::Cmp(
-            op,
-            map_rec_val_to_fid(map, gfields, &a, fid_ctx, rec_ctx)?,
-            map_rec_val_to_fid(map, gfields, &c, fid_ctx, rec_ctx)?,
-        ),
-        Bool::Missing(v) => {
-            Bool::Missing(map_rec_val_to_fid(map, gfields, &v, fid_ctx, rec_ctx)?)
-        }
-        Bool::Between(v, lo, hi) => Bool::Between(
-            map_rec_val_to_fid(map, gfields, &v, fid_ctx, rec_ctx)?,
-            map_rec_val_to_fid(map, gfields, &lo, fid_ctx, rec_ctx)?,
-            map_rec_val_to_fid(map, gfields, &hi, fid_ctx, rec_ctx)?,
-        ),
-        Bool::InList(v, items) => Bool::InList(
-            map_rec_val_to_fid(map, gfields, &v, fid_ctx, rec_ctx)?,
-            items
-                .iter()
-                .map(|x| map_rec_val_to_fid(map, gfields, x, fid_ctx, rec_ctx))
-                .collect::<Option<Vec<_>>>()?,
-        ),
-        Bool::Like(a, c) => Bool::Like(
-            map_rec_val_to_fid(map, gfields, &a, fid_ctx, rec_ctx)?,
-            map_rec_val_to_fid(map, gfields, &c, fid_ctx, rec_ctx)?,
-        ),
-        Bool::Any(sub) => Bool::Any(map_rec_subq(map, gfields, &sub, fid_ctx, rec_ctx)?),
-        Bool::Unique(sub) => Bool::Unique(map_rec_subq(map, gfields, &sub, fid_ctx, rec_ctx)?),
-        Bool::AnsiAny(op, left, sub) => Bool::AnsiAny(
-            op,
-            map_rec_val_to_fid(map, gfields, &left, fid_ctx, rec_ctx)?,
-            map_rec_subq(map, gfields, &sub, fid_ctx, rec_ctx)?,
-        ),
-        Bool::AnsiAll(op, left, sub) => Bool::AnsiAll(
-            op,
-            map_rec_val_to_fid(map, gfields, &left, fid_ctx, rec_ctx)?,
-            map_rec_subq(map, gfields, &sub, fid_ctx, rec_ctx)?,
-        ),
-        // STARTING / CONTAINING / SIMILAR / the equiv forms over
-        // aggregate output: unprobed
-        _ => return None,
-    })
-}
-
 /// RETURNING value INTO :var - a begin of assignments to variables
 /// (probed: INSERT reads its store context, UPDATE the NEW record, DELETE
 /// the erased stream).
@@ -13234,7 +12415,9 @@ fn emit_cursor_decl(out: &mut Vec<u8>, d: &CursorDecl) {
 /// after the loop, the same send with EOF 0. All probed.
 pub fn compile_procedure(sql: &str) -> Option<Vec<u8>> {
     let toks = lex(sql.trim().trim_end_matches(';'))?;
+    let more = recursive_members(&toks);
     let mut p = P::fresh(&toks);
+    p.more = &more;
     if !(p.kw("CREATE") && p.kw("PROCEDURE")) {
         return None;
     }
@@ -13327,8 +12510,8 @@ thread_local! {
     static COLLATED_COLUMNS: std::cell::RefCell<Vec<(String, String, TypeSpec)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// The domains a routine's declarations may name (`P D_DATE`, `TYPE OF
-/// D_DATE`), each with its type. Empty leaves those spellings refused.
+// The domains a routine's declarations may name (`P D_DATE`, `TYPE OF
+// D_DATE`), each with its type. Empty leaves those spellings refused.
 thread_local! {
     /// the SELECTABLE PROCEDURES WITHOUT INPUTS the text names - set by the
     /// caller from its catalog, as [set_domains] is: a bare `FROM SP1` is
@@ -14013,6 +13196,19 @@ fn literal_default(source: &str) -> Option<Val> {
     if let Some(body) = text.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')) {
         return Some(Val::Str(body.replace("''", "'")));
     }
+    let body = text.strip_prefix('-').unwrap_or(text);
+    if text.starts_with(['q', 'Q']) || body.starts_with("0x") || body.starts_with("0X") || fire_crab_ods::decfloat::int128_literal(body).is_some_and(|v| i64::try_from(v).is_err()) {
+        return match (lex(body)?.as_slice(), body.len() < text.len()) {
+            ([Tok::Str(s)], false) => Some(Val::Str(s.clone())),
+            ([Tok::Int(n)], neg) => {
+                let n = if neg { n.checked_neg()? } else { *n };
+                Some(i32::try_from(n).map_or(Val::Int64(n), Val::Int))
+            }
+            ([Tok::Int64Edge], true) => Some(Val::Int64(i64::MIN)),
+            ([Tok::Int128(t, sc)], neg) => Some(Val::Int128Lit(if neg { format!("-{t}") } else { t.clone() }, *sc)),
+            _ => None,
+        };
+    }
     if let Ok(n) = text.parse::<i64>() {
         return Some(i32::try_from(n).map_or(Val::Int64(n), Val::Int));
     }
@@ -14036,10 +13232,15 @@ fn param_default_source(p: &mut P) -> Option<String> {
     let src = match p.t.get(p.i)? {
         Tok::Int(n) => {
             p.i += 1;
-            if neg { format!("-{}", n) } else { format!("{}", n) }
+            let hex = text_as_written(p.i - 1, p.i).filter(|t| t.starts_with("0x") || t.starts_with("0X"));
+            match hex {
+                Some(t) => format!("{}{t}", if neg { "-" } else { "" }),
+                None if neg => format!("-{}", n),
+                None => format!("{}", n),
+            }
         }
         Tok::Dec(_, scale) if *scale == 0 => return None,
-        Tok::Dec(..) | Tok::Double(_) => {
+        Tok::Dec(..) | Tok::Double(_) | Tok::Int128(..) | Tok::Int64Edge => {
             p.i += 1;
             format!("{}{}", if neg { "-" } else { "" }, text_as_written(p.i - 1, p.i)?)
         }
@@ -14055,7 +13256,9 @@ fn param_default_source(p: &mut P) -> Option<String> {
         Tok::Str(sv) if !neg => {
             let sv = sv.clone();
             p.i += 1;
-            format!("'{}'", sv.replace('\'', "''"))
+            text_as_written(p.i - 1, p.i)
+                .filter(|t| t.starts_with(['q', 'Q']))
+                .unwrap_or_else(|| format!("'{}'", sv.replace('\'', "''")))
         }
         Tok::Ident(w) if !neg && w.eq_ignore_ascii_case("NULL") => {
             p.i += 1;
@@ -14406,48 +13609,6 @@ enum HandlerCode {
 /// A FOR SELECT / SELECT INTO inside a body: `label` is Some for the
 /// looping form (blr_label N + blr_for) and None for the singular
 /// (blr_for over blr_singular, no label).
-/// A RECURSIVE cte in a body FOR SELECT: blr_recurse with an anchor
-/// branch (a real stream, the cte name riding the relation2 alias
-/// like every inlined cte) and a STREAM-LESS recursive branch whose
-/// references read fid(recurse ctx, slot). Single-column, UNION ALL
-/// (probed).
-#[derive(Clone, Debug, PartialEq)]
-struct RecCte {
-    /// the context the recursion binds (fid reads); the SECONDARY
-    /// recursive context (GEN_stuff_context's extra byte) sits one
-    /// slot BELOW it
-    ctx: u8,
-    secondary: u8,
-    /// the cte references' slots in the outer FROM order, with
-    /// each tower's (secondary, recurse, anchor) triple in parallel
-    /// (slice 52 - twins and more stand a tower per reference;
-    /// towers[0] is this struct's own triple)
-    cte_slots: Vec<usize>,
-    towers: Vec<(u8, u8, u8)>,
-    /// the anchor: table name, its context, WHERE, the single item
-    anchor_table: String,
-    /// the alias text: "CTE" "PUBLIC"."TABLE" (the inlined-cte law)
-    anchor_alias: String,
-    anchor_ctx: u8,
-    anchor_wher: Option<Bool>,
-    /// the anchor's own DISTINCT (slice 46): its project carries
-    /// the RAW anchor fields, before any per-column int64 cast
-    anchor_distinct: bool,
-    /// the anchor's own FIRST / SKIP (slice 47)
-    anchor_first: Option<Val>,
-    anchor_skip: Option<Val>,
-    /// the recursive member's own FIRST / SKIP (slice 47)
-    rec_first: Option<Val>,
-    rec_skip: Option<Val>,
-    /// one entry per cte column: the anchor's item and whether it
-    /// wraps in cast(int64). The unification is PER COLUMN (probed
-    /// on a two-column recursion): only the column whose RECURSIVE
-    /// item is integer arithmetic promotes - its sibling stays bare
-    anchor_items: Vec<(Val, bool)>,
-    rec_wher: Option<Bool>,
-    rec_items: Vec<Val>,
-}
-
 struct ForSel {
     label: Option<u8>,
     stream: Stream,
@@ -14493,8 +13654,6 @@ struct ForSel {
     col_vals: Vec<Val>,
     into: Vec<u16>,
     do_stmt: Option<Box<TrigStmt>>,
-    /// WITH RECURSIVE: the whole rse is the recursion tower
-    recurse: Option<RecCte>,
 }
 
 /// The body of a blr_map: slot indexes then entries - group keys,
@@ -14657,10 +13816,23 @@ thread_local! {
 /// In a target's slot: the input parameter of that number, not the variable.
 const PARAM_SLOT: u16 = 0x8000;
 
+/// In a target's slot: the column of that number in [ROW_TARGETS].
+const ROW_SLOT: u16 = 0x4000;
+
+thread_local! {
+    /// The `NEW.<column>`s the trigger being compiled reads INTO; None where
+    /// its row is not written (AFTER an event, or no row at all).
+    static ROW_TARGETS: std::cell::RefCell<Option<Vec<Val>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// What an assignment writes ([P::target]).
 fn emit_target(out: &mut Vec<u8>, slot: &u16) {
     if slot & PARAM_SLOT != 0 {
         return emit_val(out, &Val::InParam(slot & !PARAM_SLOT));
+    }
+    if slot & ROW_SLOT != 0 {
+        let field = ROW_TARGETS.with(|r| r.borrow().as_ref().map(|all| all[usize::from(slot & !ROW_SLOT)].clone()));
+        return emit_val(out, &field.unwrap_or(Val::Null));
     }
     out.push(blr::VARIABLE);
     out.extend_from_slice(&slot.to_le_bytes());
@@ -14728,72 +13900,7 @@ fn emit_for_rse(out: &mut Vec<u8>, f: &ForSel) {
     // holds (measured: `.. FROM T, SRC` beside a window is `rse 1
     // window (rse 2 ..)`)
     out.push(if f.aggregate || !f.windows.is_empty() { 1 } else { rse_stream_count(&f.joins) });
-    if let Some(rc) = &f.recurse {
-        if f.aggregate {
-            // the aggregate node stands as the outer rse's
-            // stream, over an inner rse whose stream is the
-            // tower - or the join scaffolding over it (slice
-            // 50 measured G1, slice 51 J12/J34)
-            out.push(blr::AGGREGATE);
-            out.push(f.agg_ctx);
-            out.push(blr::RSE);
-            out.push(rse_stream_count(&f.joins));
-        }
-        if f.joins.is_empty() {
-            emit_rec_tower(out, rc);
-        } else {
-            emit_rec_join_streams(out, rc, &f.stream, f.ctx, &f.joins);
-        }
-        if f.aggregate {
-            // the WHERE lives in the aggregate's inner rse,
-            // after the tower; then GROUP_BY in clause order,
-            // the MAP in select-list order, FIRST / SKIP,
-            // HAVING - the shared sort follows (slice 50,
-            // measured G1/G5/G9/G24)
-            if let Some(b) = &f.boolean {
-                out.push(blr::BOOLEAN);
-                emit_bool(out, b);
-            }
-            out.push(blr::END);
-            out.push(blr::GROUP_BY);
-            out.push(f.group_keys.len() as u8);
-            for k in &f.group_keys {
-                emit_val(out, k);
-            }
-            out.push(blr::MAP);
-            out.extend_from_slice(&(f.map.len() as u16).to_le_bytes());
-            emit_map_entries(out, &f.map);
-            if let Some(v) = &f.first {
-                out.push(blr::FIRST);
-                emit_val(out, v);
-            }
-            if let Some(v) = &f.skip {
-                out.push(blr::SKIP);
-                emit_val(out, v);
-            }
-            if let Some(h) = &f.having {
-                out.push(blr::BOOLEAN);
-                emit_bool(out, h);
-            }
-        } else {
-            // the OUTER select's FIRST / SKIP / WHERE ride the
-            // outer rse after the tower, before the shared sort
-            // (slice 49, measured order: FIRST, SKIP, boolean,
-            // SORT, PROJECT)
-            if let Some(v) = &f.first {
-                out.push(blr::FIRST);
-                emit_val(out, v);
-            }
-            if let Some(v) = &f.skip {
-                out.push(blr::SKIP);
-                emit_val(out, v);
-            }
-            if let Some(b) = &f.boolean {
-                out.push(blr::BOOLEAN);
-                emit_bool(out, b);
-            }
-        }
-    } else if f.aggregate && f.windows.is_empty() {
+    if f.aggregate && f.windows.is_empty() {
         out.push(blr::AGGREGATE);
         out.push(f.agg_ctx);
         out.push(blr::RSE);
@@ -15502,13 +14609,14 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
             let no_target = vec![blr::MISSING, blr::DBKEY, *tgt_ctx];
             // (a derived source is told by the streams its query reads: an
             // aggregate's own, every one of a join's)
-            let (first, more) = match &src.derived {
-                Some(d) if d.agg.is_some() => (*src_ctx + 1, 0),
-                Some(d) => (*src_ctx, d.joins.len() as u8),
-                None => (*src_ctx, 0),
+            let read: Vec<u8> = match &src.derived {
+                Some(d) if d.tree.is_some() => d.tree.iter().flat_map(|t| t.contexts.clone()).collect(),
+                Some(d) if d.agg.is_some() => vec![*src_ctx + 1],
+                Some(d) => (*src_ctx..=*src_ctx + d.joins.len() as u8).collect(),
+                None => vec![*src_ctx],
             };
-            let mut no_source = vec![blr::MISSING, blr::DERIVED_EXPR, more + 1];
-            no_source.extend(first..=first + more);
+            let mut no_source = vec![blr::MISSING, blr::DERIVED_EXPR, read.len() as u8];
+            no_source.extend(read);
             no_source.extend_from_slice(&[blr::LITERAL, blr::BOOL, 1]);
             let both = |op: u8, a: Vec<u8>, b: Vec<u8>| match (a.is_empty(), b.is_empty()) {
                 (false, false) => [vec![op], a, b].concat(),
@@ -16131,7 +15239,10 @@ impl<'a> P<'a> {
                 }
                 Tok::Semi => break,
                 Tok::Comma if nested.is_empty() && from => rich = true,
+                // (a condition as a column)
+                Tok::Cmp(_) if !from => rich = true,
                 Tok::Ident(w) if nested.is_empty() => match w.as_str() {
+                    "IS" | "LIKE" | "IN" | "BETWEEN" | "CONTAINING" | "STARTING" | "SIMILAR" | "NOT" | "EXISTS" if !from => rich = true,
                     "INTO" | "DO" | "AS" if from => break,
                     "ORDER" if union => break,
                     "SELECT" => from = false,
@@ -16139,6 +15250,7 @@ impl<'a> P<'a> {
                     "FROM" if !self.from_is_distinct(j) => {
                         from = true;
                         rich |= called || matches!(self.t.get(j + 2), Some(Tok::LParen));
+                        rich |= matches!(self.t.get(j + 1), Some(Tok::Ident(n)) if self.reads_cte(n));
                     }
                     "JOIN" | "GROUP" | "HAVING" => rich = true,
                     "OVER" => rich = true,
@@ -16187,8 +15299,9 @@ impl<'a> P<'a> {
     /// ...that statement: each branch is a select of its own, its streams
     /// numbered after the union's and after the branches before it, and its
     /// values are a map over it (measured).
-    fn union_of_selects(&mut self, is_for: bool) -> Option<TrigStmt> {
-        let insert_src = std::mem::take(&mut self.insert_src);
+    fn union_of_selects(&mut self, is_for: bool, tree: bool) -> Option<TrigStmt> {
+        let insert_src = std::mem::take(&mut self.insert_src) || tree;
+        let mut names = Vec::new();
         let around = std::mem::take(&mut self.streams);
         let base = self.base;
         let ctx = u8::try_from(around.len()).ok()?.checked_add(base)?;
@@ -16211,6 +15324,9 @@ impl<'a> P<'a> {
             self.base = base.checked_add(u8::try_from(streams.len()).ok()?)?;
             self.union_branch = true;
             let TrigStmt::ForSel(one) = self.select_stmt(false)? else { return None };
+            if selects.is_empty() {
+                names = std::mem::take(&mut self.item_names);
+            }
             streams.append(&mut self.streams);
             selects.push(*one);
             if !self.kw("UNION") {
@@ -16234,6 +15350,12 @@ impl<'a> P<'a> {
             .collect::<Option<_>>()?;
         let mut common = typed.clone();
         self.unify_union(&mut common)?;
+        self.item_names = names;
+        for k in 0..n {
+            if let Some(d) = self.union_branch_dsc(&common[0][k]) {
+                self.fid_types.insert((ctx, k as u16), d);
+            }
+        }
         for (b, own) in cols.iter_mut().enumerate() {
             for (k, v) in own.iter_mut().enumerate() {
                 if common[b][k] != typed[b][k] {
@@ -16283,12 +15405,7 @@ impl<'a> P<'a> {
                 return None;
             }
             loop {
-                if matches!(self.t.get(self.i), Some(Tok::Colon)) {
-                    self.i += 1;
-                }
-                let Some(Tok::Ident(name)) = self.t.get(self.i) else { return None };
-                into.push(self.target(name)?);
-                self.i += 1;
+                into.push(self.into_target()?);
                 if !matches!(self.t.get(self.i), Some(Tok::Comma)) {
                     break;
                 }
@@ -16311,7 +15428,7 @@ impl<'a> P<'a> {
             self.next_label = at;
             label = Some(at);
             do_stmt = Some(Box::new(body?));
-        } else if !matches!(self.t.get(self.i), Some(Tok::Ident(w)) if insert_src && w == "RETURNING") {
+        } else if !tree && !matches!(self.t.get(self.i), Some(Tok::Ident(w)) if insert_src && w == "RETURNING") {
             if !matches!(self.t.get(self.i), Some(Tok::Semi)) {
                 return None;
             }
@@ -16345,7 +15462,6 @@ impl<'a> P<'a> {
             col_vals: (0..n).map(|i| Val::Fid(ctx, i as u16)).collect(),
             into,
             do_stmt,
-            recurse: None,
         })))
     }
 
@@ -16356,7 +15472,7 @@ impl<'a> P<'a> {
     fn select_stmt(&mut self, is_for: bool) -> Option<TrigStmt> {
         let branch = std::mem::take(&mut self.union_branch);
         if !branch && self.cursor_src.is_none() && self.structured_union_ahead() {
-            return self.union_of_selects(is_for);
+            return self.union_of_selects(is_for, false);
         }
         let cursor_src = self.cursor_src.take();
         let insert_src = branch || std::mem::take(&mut self.insert_src) || cursor_src.is_some();
@@ -16960,7 +16076,13 @@ impl<'a> P<'a> {
                     [Tok::Ident(_), Tok::Dot, Tok::Ident(n)] => Some(n.clone()),
                     _ => None,
                 };
-                let bare = bare.filter(|_| matches!(items.last(), Some(Item::Col(_))));
+                // (a derived table's column too, whatever it is there)
+                let bare = bare.filter(|_| {
+                    matches!(
+                        items.last(),
+                        Some(Item::Col(_) | Item::Expr(Val::Fid(..) | Val::DerivedWrap(..) | Val::DerivedWrapN(..) | Val::Coalesce(..)))
+                    )
+                });
                 item_names.push(alias.clone().or(bare));
             }
             if let Some(a) = alias {
@@ -17838,14 +16960,7 @@ impl<'a> P<'a> {
             loop {
                 // the colon is OPTIONAL on a target variable: `INTO N`, `FETCH C INTO N`,
                 // `RETURNING_VALUES N` are the engine's too (measured on 2196)
-                if matches!(self.t.get(self.i), Some(Tok::Colon)) {
-                    self.i += 1;
-                }
-                let Some(Tok::Ident(name)) = self.t.get(self.i) else {
-                    return None;
-                };
-                let vi = self.target(name)?;
-                self.i += 1;
+                let vi = self.into_target()?;
                 into.push(vi);
                 if matches!(self.t.get(self.i), Some(Tok::Comma)) {
                     self.i += 1;
@@ -18248,6 +17363,9 @@ impl<'a> P<'a> {
                 }
             }
         }
+        if branch {
+            self.item_names = item_names.clone();
+        }
         if let Some(cn) = &cursor_src {
             // (a derived table: every column named, no two alike)
             for (k, n) in item_names.iter().enumerate() {
@@ -18303,7 +17421,6 @@ impl<'a> P<'a> {
             col_vals,
             into,
             do_stmt,
-            recurse: None,
         })))
     }
 
@@ -18667,14 +17784,7 @@ impl<'a> P<'a> {
         for c in cols {
             // the colon is OPTIONAL on a target variable: `INTO N`, `FETCH C INTO N`,
             // `RETURNING_VALUES N` are the engine's too (measured on 2196)
-            if matches!(self.t.get(self.i), Some(Tok::Colon)) {
-                self.i += 1;
-            }
-            let Some(Tok::Ident(v)) = self.t.get(self.i) else {
-                return None;
-            };
-            let vi = self.target(v)?;
-            self.i += 1;
+            let vi = self.into_target()?;
             out.push((c, vi));
             if matches!(self.t.get(self.i), Some(Tok::Comma)) {
                 self.i += 1;
@@ -18753,6 +17863,7 @@ impl<'a> P<'a> {
             return None;
         }
         let mut inner = P::fresh(self.t);
+        inner.more = self.more;
         inner.i = self.i;
         inner.in_sub = true;
         inner.sub_name = Some(name.clone());
@@ -18838,6 +17949,7 @@ impl<'a> P<'a> {
         self.i += 1;
         let with = self.kw("WITH");
         if with {
+            let _ = self.kw("RECURSIVE");
             self.parse_cte()?;
         }
         if !self.kw("SELECT") {
@@ -19881,7 +18993,7 @@ impl<'a> P<'a> {
     /// plain function calls, CASE, and non-SELECT parens
     fn rec_order_primary(&mut self) -> Option<()> {
         match self.t.get(self.i)? {
-            Tok::Int(_) | Tok::Dec(..) | Tok::Double(_) | Tok::Hex(_) | Tok::Str(_) => {
+            Tok::Int(_) | Tok::Int128(..) | Tok::Dec(..) | Tok::Double(_) | Tok::Hex(_) | Tok::Str(_) => {
                 self.i += 1;
                 Some(())
             }
@@ -20059,1575 +19171,6 @@ impl<'a> P<'a> {
         Some(())
     }
 
-    /// One FROM item against the FROM plan: the scanned name and
-    /// alias, nothing else (slice 51). The cte slot takes a
-    /// pseudo-stream - the emitter stands the tower in its place.
-    fn rec_from_walk_item(
-        &mut self,
-        want: &RecFromItem,
-        idx: usize,
-        cte: &str,
-    ) -> Option<(Stream, u8)> {
-        let Some(Tok::Ident(name)) = self.t.get(self.i) else {
-            return None;
-        };
-        if name != &want.name || (want.cte && name.as_str() != cte) {
-            return None;
-        }
-        let name = name.clone();
-        self.i += 1;
-        if self.rec_alias()? != want.alias {
-            return None;
-        }
-        let ctx = idx as u8 + self.base;
-        let st = if want.cte {
-            Stream {
-                name: cte.to_string(),
-                alias: want.alias.clone(),
-                using: Vec::new(), inner: false,
-                proc_args: None,
-                series: None,
-                derived: None,
-                sub: self.in_sub,
-                cur: None,
-            }
-        } else {
-            rec_table_stream(&name, want.alias.clone(), self.in_sub)
-        };
-        Some((st, ctx))
-    }
-
-    /// `JOIN ... USING (cols)` over the FROM scope: the desugared
-    /// ON (`left.col = right.col`, ANDed) and the merge pairs -
-    /// exactly the general path's shape, over the scope's streams
-    /// (slice 51, measured J15/J25/J46).
-    fn rec_using_on(
-        &self,
-        scope_start: usize,
-        right: usize,
-        cols: &[String],
-    ) -> Option<(Bool, Vec<(String, usize)>)> {
-        let mut sorted = cols.to_vec();
-        sorted.sort();
-        sorted.dedup();
-        if sorted.len() != cols.len() {
-            return None; // the engine rejects a doubled column
-        }
-        let has_col = |idx: usize, col: &str| match &self.streams[idx].derived {
-            None => self.streams[idx].table_has(col),
-            Some(d) => d.cols.iter().any(|(o, _)| o == col),
-        };
-        let mut pair = Vec::with_capacity(cols.len());
-        for col in cols {
-            if !has_col(right, col) {
-                return None;
-            }
-            let lefts: Vec<usize> = (scope_start..right).filter(|&i| has_col(i, col)).collect();
-            if lefts.len() != 1 {
-                return None;
-            }
-            pair.push((col.clone(), lefts[0]));
-        }
-        let mut eqs = pair.iter().map(|(c, l)| {
-            Some(Bool::Cmp(
-                CmpOp::Eql,
-                self.stream_col_val(*l, c)?,
-                self.stream_col_val(right, c)?,
-            ))
-        });
-        let mut on = eqs.next()??;
-        for e in eqs {
-            on = Bool::And(Box::new(on), Box::new(e?));
-        }
-        Some((on, pair))
-    }
-
-    /// blr_recurse tower. Context law (probed): the SECONDARY
-    /// recursive context claims the next slot, the recursion context
-    /// the one after, the anchor stream the one after that.
-    fn recursive_for(&mut self) -> Option<TrigStmt> {
-        let Some(Tok::Ident(name)) = self.t.get(self.i) else {
-            return None;
-        };
-        if is_keyword(name) {
-            return None;
-        }
-        let cte = name.clone();
-        // the outer FROM ahead, planned before any stream binds, so
-        // the table streams take their contexts in FROM order with
-        // the tower's triple wherever the cte reference sits (slice
-        // 51, measured J1/J2). A FROM the scan cannot plan keeps
-        // the legacy triple-first layout and refuses below as before
-        let plan = rec_from_plan(self.t, self.i, &cte);
-        let from_base = self.streams.len();
-        // every FROM item binds now, tables and tower triples in
-        // FROM order: pos_index[FROM position] is the stream index
-        // (a cte answers at its triple's middle slot), tower_idx the
-        // triples' own indices in reference order (slice 52 - twins
-        // and more stand a triple per reference)
-        let mut pos_index: Vec<usize> = Vec::new();
-        let mut tower_idx: Vec<(usize, usize, usize)> = Vec::new();
-        if let Some(p) = &plan {
-            for it in &p.items {
-                if it.cte {
-                    let t0 = self.streams.len();
-                    for _ in 0..3 {
-                        self.streams.push(Stream {
-                            name: String::new(),
-                            alias: None,
-                            derived: None,
-                            sub: self.in_sub,
-                            cur: None,
-                            proc_args: None,
-                            series: None,
-                            using: Vec::new(), inner: false,
-                        });
-                    }
-                    tower_idx.push((t0, t0 + 1, t0 + 2));
-                    pos_index.push(t0 + 1);
-                } else {
-                    pos_index.push(self.streams.len());
-                    self.streams.push(rec_table_stream(
-                        &it.name,
-                        it.alias.clone(),
-                        self.in_sub,
-                    ));
-                }
-            }
-        }
-        self.i += 1;
-        if !self.kw("AS") || !matches!(self.t.get(self.i), Some(Tok::LParen)) {
-            return None;
-        }
-        self.i += 1;
-        if plan.is_none() {
-            // legacy triple-first layout (no plan)
-            for _ in 0..3 {
-                self.streams.push(Stream {
-                    name: String::new(),
-                    alias: None,
-                    derived: None,
-                    sub: self.in_sub,
-                    cur: None,
-                    proc_args: None,
-                    series: None,
-                    using: Vec::new(), inner: false,
-                });
-            }
-            let t0 = self.streams.len() - 3;
-            tower_idx.push((t0, t0 + 1, t0 + 2));
-        }
-        // contexts: secondary, recurse, anchor - in that order, of
-        // the FIRST tower (the anchor/member parse binds it; twins
-        // rebind by remap at emission)
-        let (secondary, ctx, anchor_ctx) = (
-            tower_idx[0].0 as u8 + self.base,
-            tower_idx[0].1 as u8 + self.base,
-            tower_idx[0].2 as u8 + self.base,
-        );
-        let cte_idx = tower_idx[0].1;
-        // ---- the anchor branch: SELECT <col> [, ...] FROM <table>
-        if !self.kw("SELECT") {
-            return None;
-        }
-        // the anchor's own FIRST / SKIP (slice 47 - measured
-        // inside the anchor rse, before its boolean), then its
-        // DISTINCT or ALL (slice 46)
-        let anchor_first = if self.kw("FIRST") {
-            Some(self.limit_operand()?)
-        } else {
-            None
-        };
-        let anchor_skip = if self.kw("SKIP") {
-            Some(self.limit_operand()?)
-        } else {
-            None
-        };
-        let anchor_distinct = self.kw("DISTINCT");
-        if !anchor_distinct {
-            let _ = self.kw("ALL");
-        }
-        let mut acols: Vec<String> = Vec::new();
-        loop {
-            let Some(Tok::Ident(c)) = self.t.get(self.i) else {
-                return None;
-            };
-            if is_keyword(c) {
-                return None;
-            }
-            acols.push(c.clone());
-            self.i += 1;
-            if matches!(self.t.get(self.i), Some(Tok::Comma)) {
-                self.i += 1;
-            } else {
-                break;
-            }
-        }
-        let acol = acols[0].clone();
-        if !self.kw("FROM") {
-            return None;
-        }
-        let Some(Tok::Ident(table)) = self.t.get(self.i) else {
-            return None;
-        };
-        if is_keyword(table) {
-            return None;
-        }
-        let table = table.clone();
-        self.i += 1;
-        // anchor WHERE: bare names bind the anchor stream - resolve
-        // by hand (plain columns and literals only, this slice)
-        let anchor_wher = if self.kw("WHERE") {
-            Some(self.rec_bool(anchor_ctx, &cte, ctx, &acols, false)?)
-        } else {
-            None
-        };
-        if !self.kw("UNION") || !self.kw("ALL") || !self.kw("SELECT") {
-            return None;
-        }
-        // the recursive member's own FIRST / SKIP (slice 47 -
-        // measured inside the stream-less rse, before its
-        // boolean); DISTINCT there is the engine's error (WC)
-        let rec_first = if self.kw("FIRST") {
-            Some(self.limit_operand()?)
-        } else {
-            None
-        };
-        let rec_skip = if self.kw("SKIP") {
-            Some(self.limit_operand()?)
-        } else {
-            None
-        };
-        // ---- the recursive branch: <item> [, ...] FROM <name>
-        let mut rec_items = Vec::new();
-        loop {
-            rec_items.push(self.rec_val(&cte, ctx, &acols)?);
-            if matches!(self.t.get(self.i), Some(Tok::Comma)) {
-                self.i += 1;
-            } else {
-                break;
-            }
-        }
-        if rec_items.len() != acols.len() {
-            return None;
-        }
-        // the unification is PER COLUMN: a column whose RECURSIVE
-        // item is integer arithmetic types int64 and its anchor
-        // field casts; a plain column's does not (probed)
-        let anchor_items: Vec<(Val, bool)> = acols
-            .iter()
-            .zip(&rec_items)
-            .map(|(c, r)| {
-                (
-                    Val::Field(anchor_ctx, c.clone()),
-                    matches!(r, Val::Add(..) | Val::Sub(..)),
-                )
-            })
-            .collect();
-        if !self.kw("FROM") {
-            return None;
-        }
-        if !matches!(self.t.get(self.i), Some(Tok::Ident(w)) if *w == cte) {
-            return None;
-        }
-        self.i += 1;
-        let rec_wher = if self.kw("WHERE") {
-            Some(self.rec_bool(0, &cte, ctx, &acols, true)?)
-        } else {
-            None
-        };
-        // a ROWS / OFFSET / FETCH trailer on the recursive member
-        // parses and leaves NO BLR trace (slice 47, measured A7/B1-B3:
-        // byte-identical to the untrailered recursion) - consumed
-        // and dropped; anything else before the paren refuses
-        self.rec_trailer()?;
-        if !matches!(self.t.get(self.i), Some(Tok::RParen)) {
-            return None;
-        }
-        self.i += 1;
-        // ---- the outer select over the cte (slices 49-50): the
-        // whole single-stream surface - FIRST / SKIP, DISTINCT, item
-        // expressions, star, WHERE, ORDER BY, GROUP BY / HAVING,
-        // whole-item aggregates, the ROWS / OFFSET / FETCH trailer -
-        // compiled by the general leaf parsers over a derived scope
-        // whose columns read fid(recurse ctx, slot). Joins, windows,
-        // PLAN, LOCK, AS CURSOR, qualified stars, boolean items,
-        // LIST, statistical verbs, aggregates inside expressions and
-        // FILTER over column args stay refused (the engine answers
-        // all but LOCK - unmeasured shapes, named gaps); the long
-        // direction spellings refuse with the general parser's
-        // shared gap
-        if !self.kw("SELECT") {
-            return None;
-        }
-        let outer_first = if self.kw("FIRST") {
-            Some(self.limit_operand()?)
-        } else {
-            None
-        };
-        let outer_skip = if self.kw("SKIP") {
-            Some(self.limit_operand()?)
-        } else {
-            None
-        };
-        let outer_distinct = self.kw("DISTINCT");
-        if !outer_distinct {
-            let _ = self.kw("ALL");
-        }
-        // the outer alias comes from the FROM plan (slice 51) -
-        // one per cte reference now, read at scope setup (slice 52);
-        // without a plan the legacy forward scan finds FROM <cte>
-        // at depth 0 (a subquery's or EXTRACT's FROM sits deeper)
-        let mut outer_alias: Option<String> = None;
-        if plan.is_none() {
-            let mut j = self.i;
-            let mut depth = 0i32;
-            while let Some(t) = self.t.get(j) {
-                match t {
-                    Tok::LParen => depth += 1,
-                    Tok::RParen => {
-                        depth -= 1;
-                        if depth < 0 {
-                            break;
-                        }
-                    }
-                    Tok::Ident(w) if depth == 0 && w == "FROM" => {
-                        if matches!(self.t.get(j + 1), Some(Tok::Ident(c)) if *c == cte)
-                        {
-                            let mut k = j + 2;
-                            if matches!(self.t.get(k), Some(Tok::Ident(a)) if a == "AS")
-                            {
-                                k += 1;
-                            }
-                            if let Some(Tok::Ident(a)) = self.t.get(k) {
-                                if !is_keyword(a)
-                                    && !matches!(a.as_str(), "OVER" | "TO" | "ROW")
-                                {
-                                    outer_alias = Some(a.clone());
-                                }
-                            }
-                        }
-                        break;
-                    }
-                    _ => {}
-                }
-                j += 1;
-            }
-        }
-        // the cte scopes: each reference's recurse-context
-        // placeholder becomes a derived stream answering to that
-        // reference's alias (or the cte name when bare), its columns
-        // that tower's recurse fids. Restored before the DO body so
-        // no later statement sees them
-        let mut saved_scopes: Vec<(usize, Stream)> = Vec::new();
-        if let Some(p) = &plan {
-            let mut j = 0usize;
-            for it in &p.items {
-                if !it.cte {
-                    continue;
-                }
-                let tidx = tower_idx[j].1;
-                let tctx = tidx as u8 + self.base;
-                let saved = std::mem::replace(
-                    &mut self.streams[tidx],
-                    rec_scope_stream(self.in_sub, &cte, it.alias.clone(), &acols, tctx),
-                );
-                saved_scopes.push((tidx, saved));
-                j += 1;
-            }
-        } else {
-            let saved = std::mem::replace(
-                &mut self.streams[cte_idx],
-                rec_scope_stream(self.in_sub, &cte, outer_alias.clone(), &acols, ctx),
-            );
-            saved_scopes.push((cte_idx, saved));
-        }
-        let saved_sub = self.sub.replace(cte_idx);
-        let saved_agg_mode = std::mem::replace(&mut self.agg_mode, false);
-        let saved_scope = self.merge_scope;
-        // the recurse fids' descriptors for FILTER/CASE/IN
-        // unification (slice 53): one tower middle per reference,
-        // each column the anchor's raw catalog type
-        let saved_rec_fid = std::mem::take(&mut self.rec_fid_ctxs);
-        let saved_rec_dsc = std::mem::take(&mut self.rec_col_dsc);
-        self.rec_fid_ctxs = tower_idx.iter().map(|t| t.1 as u8 + self.base).collect();
-        self.rec_col_dsc = acols.iter().map(|c| catalog_type(&table, c)).collect();
-        if let Some(p) = &plan {
-            if !p.joins.is_empty() {
-                // over joins the FROM streams resolve together: bare
-                // names disambiguate through the catalog, USING pairs
-                // merge to COALESCE (slice 51 - the general scope law)
-                self.merge_scope = Some((from_base, self.streams.len()));
-            }
-            // USING pairs ride the streams before the items parse, so
-            // a merged column resolves to its COALESCE (slice 51,
-            // measured J15/J25/J46)
-            for (si, step) in p.joins.iter().enumerate() {
-                let Some(cols) = &step.using else {
-                    continue;
-                };
-                let ri = pos_index[1 + si];
-                let (_, pair) = self.rec_using_on(from_base, ri, cols)?;
-                self.streams[ri].using = pair;
-            }
-        }
-        // items + aliases; star stands ALONE (the engine's -104 on
-        // `*, 1`); a whole-item aggregate takes the Agg arm (LIST,
-        // statistical verbs and aggregates inside expressions refuse
-        // - unmeasured; OVER after the call is the window gap)
-        enum RecItem {
-            Col(Val),
-            Agg(MapEntry),
-            /// an expression holding aggregate calls: the value with
-            /// provisional-slot markers plus the local map they index
-            /// (rebuilt in select order after, like the table path)
-            Expr(Val, Vec<MapEntry>),
-        }
-        let mut items: Vec<RecItem> = Vec::new();
-        let mut item_names: Vec<Option<String>> = Vec::new();
-        loop {
-            if matches!(self.t.get(self.i), Some(Tok::Star)) {
-                if !items.is_empty() {
-                    return None;
-                }
-                self.i += 1;
-                if plan.as_ref().is_some_and(|p| !p.joins.is_empty()) {
-                    // over joins: every FROM stream's columns in
-                    // order, a USING merge riding its left side as
-                    // COALESCE in place - the general star law
-                    // (slice 51, measured J29/J42/J43)
-                    for idx in from_base..self.streams.len() {
-                        for (c, l) in &self.streams[idx].using {
-                            if self.streams[*l].using.iter().any(|(d, _)| d == c) {
-                                return None; // transitive merge: unprobed
-                            }
-                        }
-                    }
-                    for idx in from_base..self.streams.len() {
-                        if self.streams[idx].name.is_empty()
-                            && self.streams[idx].derived.is_none()
-                        {
-                            continue; // the tower's empty placeholders
-                        }
-                        let fields = self.star_fields(idx)?;
-                        for (nm, v) in self.star_names(idx)?.into_iter().zip(fields) {
-                            // right side of a merge: skipped, the pair
-                            // rides on the left
-                            if self.streams[idx].using.iter().any(|(c, _)| c == &nm) {
-                                continue;
-                            }
-                            // left side of a merge: the COALESCE pair
-                            // in place
-                            let pair = (idx + 1..self.streams.len()).find_map(|r| {
-                                self.streams[r]
-                                    .using
-                                    .iter()
-                                    .find(|(c, l)| c == &nm && *l == idx)
-                                    .map(|_| r)
-                            });
-                            let (nm, v) = if let Some(r) = pair {
-                                (
-                                    nm.clone(),
-                                    Val::Coalesce(vec![
-                                        self.stream_col_val(idx, &nm)?,
-                                        self.stream_col_val(r, &nm)?,
-                                    ]),
-                                )
-                            } else {
-                                (nm, v)
-                            };
-                            items.push(RecItem::Col(v));
-                            item_names.push(Some(nm));
-                        }
-                    }
-                } else {
-                    for v in self.star_fields(cte_idx)? {
-                        items.push(RecItem::Col(v));
-                    }
-                    for c in &acols {
-                        item_names.push(Some(c.clone()));
-                    }
-                }
-                break;
-            }
-            // `<stream>.*`, beside other items - the general
-            // qualified-star law over the FROM streams (slice 51,
-            // measured J30/J33/J44/J45/J62: the cte's star is its
-            // columns, byte-identical to the hand-written list)
-            let qstar = match (
-                self.t.get(self.i),
-                self.t.get(self.i + 1),
-                self.t.get(self.i + 2),
-            ) {
-                (Some(Tok::Ident(q)), Some(Tok::Dot), Some(Tok::Star)) => Some(q.clone()),
-                _ => None,
-            };
-            if let Some(q) = qstar {
-                self.i += 3;
-                let hits: Vec<usize> = (from_base..self.streams.len())
-                    .filter(|&k| {
-                        let st = &self.streams[k];
-                        st.alias
-                            .as_deref()
-                            .map_or(st.derived.is_none() && st.goes_by(&q), |a| a == q)
-                    })
-                    .collect();
-                if hits.len() != 1 {
-                    return None; // no such stream, or two of them
-                }
-                for (nm, v) in self.star_names(hits[0])?.into_iter().zip(self.star_fields(hits[0])?) {
-                    items.push(RecItem::Col(v));
-                    item_names.push(Some(nm));
-                }
-                match self.t.get(self.i) {
-                    Some(Tok::Comma) => {
-                        self.i += 1;
-                        continue;
-                    }
-                    Some(Tok::Ident(w)) if w == "FROM" => break,
-                    _ => return None,
-                }
-            }
-            // a whole-item aggregate: the call (with its WITHIN
-            // and FILTER trailers) must END the item - anything past
-            // it is an expression item (the Expr arm below)
-            let agg_arm = match self.t.get(self.i) {
-                Some(Tok::Ident(w))
-                    if matches!(self.t.get(self.i + 1), Some(Tok::LParen))
-                        && (matches!(w.as_str(), "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" | "LIST")
-                            || stat_agg_arity(w).is_some()) =>
-                {
-                    Some(w.clone())
-                }
-                _ => None,
-            }
-            .filter(|w| {
-                let mut end = self.paren_close(self.i + 1).map_or(self.t.len(), |c| c + 1);
-                if w == "LIST"
-                    && matches!(self.t.get(end), Some(Tok::Ident(x)) if x == "WITHIN")
-                    && matches!(self.t.get(end + 1), Some(Tok::Ident(x)) if x == "GROUP")
-                    && matches!(self.t.get(end + 2), Some(Tok::LParen))
-                {
-                    end = self.paren_close(end + 2).map_or(self.t.len(), |c| c + 1);
-                }
-                if matches!(self.t.get(end), Some(Tok::Ident(x)) if x == "FILTER")
-                    && matches!(self.t.get(end + 1), Some(Tok::LParen))
-                {
-                    end = self.paren_close(end + 1).map_or(self.t.len(), |c| c + 1);
-                }
-                end >= self.t.len()
-                    || matches!(self.t.get(end), Some(Tok::Comma))
-                    || matches!(self.t.get(end), Some(Tok::Ident(x)) if x == "FROM" || x == "AS" || !is_keyword(x))
-            });
-            let (item, mut iname) = if let Some(w) = agg_arm {
-                self.i += 1;
-                // parse_agg refuses OVER itself (the window gap) and
-                // takes FILTER (COUNT(*) FILTER serves - structural;
-                // a column arg unifies through the anchor row - slice
-                // 53, measured L11)
-                let entry = if w == "LIST" {
-                    self.rec_list_agg()?
-                } else if stat_agg_arity(&w).is_some() {
-                    self.rec_stat_agg(&w)?
-                } else {
-                    let (verb, arg) = self.parse_agg(&w)?;
-                    MapEntry::Agg(verb, arg)
-                };
-                (RecItem::Agg(entry), None)
-            } else {
-                // an aggregate call inside the item (outside any
-                // subquery, not a window call - the table
-                // agg_expr_ahead scan): the Expr arm parses it
-                // against a LOCAL map (slice 53)
-                let mut k = self.i;
-                let mut stack: Vec<bool> = Vec::new();
-                let mut expr_agg = false;
-                loop {
-                    match self.t.get(k) {
-                        None => break,
-                        Some(Tok::Comma) if stack.is_empty() => break,
-                        Some(Tok::RParen) if stack.is_empty() => break,
-                        Some(Tok::Ident(w))
-                            if stack.is_empty()
-                                && matches!(
-                                    w.as_str(),
-                                    "FROM" | "WHERE" | "GROUP" | "HAVING" | "ORDER" | "INTO"
-                                ) =>
-                        {
-                            break;
-                        }
-                        Some(Tok::LParen) => stack.push(matches!(
-                            self.t.get(k + 1),
-                            Some(Tok::Ident(w)) if w == "SELECT"
-                        )),
-                        Some(Tok::RParen) => {
-                            stack.pop();
-                        }
-                        Some(Tok::Ident(w))
-                            if !stack.iter().any(|x| *x)
-                                && (matches!(
-                                    w.as_str(),
-                                    "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" | "LIST"
-                                ) || stat_agg_arity(w).is_some())
-                                && matches!(self.t.get(k + 1), Some(Tok::LParen))
-                                && self.window_call_end(k).is_none() =>
-                        {
-                            expr_agg = true;
-                            break;
-                        }
-                        _ => {}
-                    }
-                    k += 1;
-                }
-                if expr_agg {
-                    let saved_map = std::mem::take(&mut self.agg_map);
-                    let saved_mode = self.agg_mode;
-                    let saved_fid = self.agg_fid_ctx;
-                    self.agg_mode = true;
-                    // the aggregate context is claimed after the FROM
-                    // walk, so local markers take a provisional
-                    // context no stream reaches (renumbered after)
-                    self.agg_fid_ctx = REC_PROV_CTX;
-                    let v = self.val()?;
-                    let entries = std::mem::take(&mut self.agg_map);
-                    self.agg_map = saved_map;
-                    self.agg_mode = saved_mode;
-                    self.agg_fid_ctx = saved_fid;
-                    (RecItem::Expr(v, entries), None)
-                } else {
-                    let v = self.val()?;
-                    // the item's NAME as ORDER BY sees it: its alias,
-                    // else the column a bare/qualified column reference
-                    // names, else none (the general law)
-                    let iname = match &v {
-                        Val::Fid(_, s) => acols.get(*s as usize).cloned(),
-                        _ => None,
-                    };
-                    (RecItem::Col(v), iname)
-                }
-            };
-            if let Some(a) = self.rec_alias()? {
-                iname = Some(a);
-            }
-            items.push(item);
-            item_names.push(iname);
-            if matches!(self.t.get(self.i), Some(Tok::Comma)) {
-                self.i += 1;
-            } else {
-                break;
-            }
-        }
-        if !self.kw("FROM") {
-            return None;
-        }
-        // the FROM clause against the plan (slice 51): each item's
-        // name and alias must be the scanned ones, each ON resolving
-        // across the FROM streams; without a plan the legacy
-        // single-cte FROM refuses joins as before
-        let (first, first_ctx, joins) = if let Some(p) = &plan {
-            let (first, fc) = self.rec_from_walk_item(&p.items[0], pos_index[0], &cte)?;
-            let mut joins: Vec<(u8, Stream, u8, Bool)> = Vec::new();
-            for (si, step) in p.joins.iter().enumerate() {
-                let idx = pos_index[1 + si];
-                if step.jt == JOIN_COMMA {
-                    if !matches!(self.t.get(self.i), Some(Tok::Comma)) {
-                        return None;
-                    }
-                    if joins.iter().any(|j: &(u8, Stream, u8, Bool)| j.0 != JOIN_COMMA) {
-                        return None; // comma mixed with a JOIN: unprobed
-                    }
-                    self.i += 1;
-                    let (st2, c2) = self.rec_from_walk_item(&p.items[1 + si], idx, &cte)?;
-                    joins.push((JOIN_COMMA, st2, c2, Bool::Missing(Val::Null)));
-                    continue;
-                }
-                let jt = if self.kw("INNER") {
-                    if !self.kw("JOIN") {
-                        return None;
-                    }
-                    0u8
-                } else if self.kw("JOIN") {
-                    0
-                } else if self.kw("LEFT") {
-                    let _ = self.kw("OUTER");
-                    if !self.kw("JOIN") {
-                        return None;
-                    }
-                    1
-                } else if self.kw("RIGHT") {
-                    let _ = self.kw("OUTER");
-                    if !self.kw("JOIN") {
-                        return None;
-                    }
-                    2
-                } else if self.kw("FULL") {
-                    let _ = self.kw("OUTER");
-                    if !self.kw("JOIN") {
-                        return None;
-                    }
-                    3
-                } else {
-                    return None;
-                };
-                if jt != step.jt {
-                    return None;
-                }
-                if joins.iter().any(|j: &(u8, Stream, u8, Bool)| j.0 == JOIN_COMMA) {
-                    return None; // a JOIN mixed with a comma: unprobed
-                }
-                let (mut st2, c2) = self.rec_from_walk_item(&p.items[1 + si], idx, &cte)?;
-                let on = if self.kw("USING") {
-                    if !matches!(self.t.get(self.i), Some(Tok::LParen)) {
-                        return None;
-                    }
-                    self.i += 1;
-                    let mut cols = Vec::new();
-                    loop {
-                        let Some(Tok::Ident(c)) = self.t.get(self.i) else {
-                            return None;
-                        };
-                        cols.push(c.clone());
-                        self.i += 1;
-                        if matches!(self.t.get(self.i), Some(Tok::Comma)) {
-                            self.i += 1;
-                            continue;
-                        }
-                        break;
-                    }
-                    if !matches!(self.t.get(self.i), Some(Tok::RParen)) {
-                        return None;
-                    }
-                    self.i += 1;
-                    if step.using.as_ref() != Some(&cols) {
-                        return None;
-                    }
-                    let (on, pair) = self.rec_using_on(from_base, idx, &cols)?;
-                    st2.using = pair.clone();
-                    self.streams[idx].using = pair;
-                    on
-                } else {
-                    if !self.kw("ON") {
-                        return None;
-                    }
-                    self.bool_or()?
-                };
-                joins.push((jt, st2, c2, on));
-            }
-            (first, fc, joins)
-        } else {
-            if !matches!(self.t.get(self.i), Some(Tok::Ident(w)) if *w == cte) {
-                return None;
-            }
-            self.i += 1;
-            // the outer alias for real (bare or AS - both probed); it
-            // must be the one the lookahead found
-            let found_alias = self.rec_alias()?;
-            if found_alias != outer_alias {
-                return None;
-            }
-            (
-                Stream {
-                    name: String::new(),
-                    alias: None,
-                    derived: None,
-                    sub: self.in_sub,
-                    cur: None,
-                    proc_args: None,
-                    series: None,
-                    using: Vec::new(), inner: false,
-                },
-                ctx,
-                Vec::new(),
-            )
-        };
-        let mut outer_boolean = if self.kw("WHERE") {
-            Some(self.bool_or()?)
-        } else {
-            None
-        };
-        // GROUP BY: a WHOLE bare-name key looks at the select list
-        // first (one hit groups that item, two are the engine's
-        // 42702), positions name plain items (an aggregate's is the
-        // engine's error), anything else groups raw (the general law)
-        let mut group_keys: Vec<Val> = Vec::new();
-        let grouped = self.kw("GROUP");
-        if grouped {
-            if !self.kw("BY") {
-                return None;
-            }
-            loop {
-                let named = match self.t.get(self.i) {
-                    Some(Tok::Ident(w)) if whole_sort_key(&self.t, self.i) => {
-                        let hits: Vec<usize> = item_names
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, n)| n.as_deref() == Some(w.as_str()))
-                            .map(|(k, _)| k)
-                            .collect();
-                        if hits.len() > 1 {
-                            return None;
-                        }
-                        hits.first().copied()
-                    }
-                    _ => None,
-                };
-                if named.is_some() {
-                    self.i += 1;
-                }
-                let key = if let Some(k) = named {
-                    match items.get(k)? {
-                        RecItem::Col(v) => v.clone(),
-                        RecItem::Agg(..) | RecItem::Expr(..) => return None,
-                    }
-                } else {
-                    self.val()?
-                };
-                let key = match key {
-                    Val::Int(n) => {
-                        match items.get(usize::try_from(n).ok()?.checked_sub(1)?)? {
-                            RecItem::Col(v) => v.clone(),
-                            RecItem::Agg(..) | RecItem::Expr(..) => return None,
-                        }
-                    }
-                    Val::Int64(n) => {
-                        match items.get(usize::try_from(n).ok()?.checked_sub(1)?)? {
-                            RecItem::Col(v) => v.clone(),
-                            RecItem::Agg(..) | RecItem::Expr(..) => return None,
-                        }
-                    }
-                    other => other,
-                };
-                group_keys.push(key);
-                if matches!(self.t.get(self.i), Some(Tok::Comma)) {
-                    self.i += 1;
-                } else {
-                    break;
-                }
-            }
-        }
-        let has_aggs = items.iter().any(|it| {
-            matches!(it, RecItem::Agg(..)) || matches!(it, RecItem::Expr(_, e) if !e.is_empty())
-        });
-        let having_ahead =
-            matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "HAVING");
-        let aggregate = has_aggs || grouped || having_ahead;
-        // unlike over tables, an item alias inside HAVING is simply
-        // invisible over the cte: the name resolves as a column
-        // (measured G42/G53 store, G41/G51 refuse for missing or
-        // ungrouped columns) - no misuse scan, natural resolution
-        // matches all four
-        let (mut col_vals, mut outer_having) = if !aggregate {
-            let mut col_vals = Vec::new();
-            for it in &items {
-                match it {
-                    RecItem::Col(v) => col_vals.push(v.clone()),
-                    RecItem::Agg(..) | RecItem::Expr(..) => return None,
-                }
-            }
-            (col_vals, None)
-        } else {
-            // the aggregate node takes the next context as a
-            // PROVISIONAL marker (slice 53): the engine allocates the
-            // outer aggregate context last, after every subquery stream
-            // parsed later (L14, L39), so no stream record is pushed
-            // here and the markers are renumbered once the whole
-            // select is parsed (the scope truncate below keeps the
-            // removal invisible outside)
-            self.agg_fid_ctx = self.streams.len() as u8 + self.base;
-            let fid_ctx = self.agg_fid_ctx;
-            let mut gfields: Vec<Val> = Vec::new();
-            for k in &group_keys {
-                collect_rec_group_fields(k, &mut gfields);
-            }
-            // coverage: past bare keys every non-aggregated item
-            // matches a key, reads nothing, or reads only bare-field
-            // keys (the general law over recurse fids)
-            let bare_or_const = |k: &Val| -> bool {
-                // a bare table column keys like a bare recurse fid
-                // (slice 51, measured J34)
-                if matches!(k, Val::Fid(c, _) if *c == ctx) || matches!(k, Val::Field(..)) {
-                    return true;
-                }
-                let mut f = Vec::new();
-                collect_rec_group_fields(k, &mut f);
-                f.is_empty()
-            };
-            if !group_keys.iter().all(bare_or_const) {
-                let bare_keys: Vec<&Val> = group_keys
-                    .iter()
-                    .filter(|k| {
-                        matches!(k, Val::Fid(c, _) if *c == ctx) || matches!(k, Val::Field(..))
-                    })
-                    .collect();
-                for it in &items {
-                    match it {
-                        RecItem::Agg(..) => {}
-                        RecItem::Col(v) => {
-                            if group_keys.iter().any(|k| k == v) {
-                                continue;
-                            }
-                            let mut f = Vec::new();
-                            collect_rec_group_fields(v, &mut f);
-                            if f.is_empty() {
-                                continue;
-                            }
-                            if !f.iter().all(|x| bare_keys.contains(&x)) {
-                                return None;
-                            }
-                        }
-                        RecItem::Expr(v, _) => {
-                            // provisional markers are aggregates, not
-                            // groupable leaves (slice 53)
-                            let mut f = Vec::new();
-                            collect_rec_group_fields(v, &mut f);
-                            f.retain(|x| !matches!(x, Val::Fid(c, _) if *c == REC_PROV_CTX));
-                            if f.is_empty() {
-                                continue;
-                            }
-                            if !f.iter().all(|x| bare_keys.contains(&x)) {
-                                return None;
-                            }
-                        }
-                    }
-                }
-            }
-            // the map in select-list order: group fields take key
-            // slots, whole-item aggregates dedup by verb+arg
-            let mut map: Vec<MapEntry> = Vec::new();
-            let mut vals: Vec<Val> = Vec::new();
-            for it in &items {
-                match it {
-                    RecItem::Col(v) => {
-                        vals.push(rebuild_rec_keys(&mut map, v, &gfields, fid_ctx)?);
-                    }
-                    RecItem::Expr(v, entries) => {
-                        vals.push(rebuild_rec_expr(&mut map, v, &gfields, fid_ctx, entries)?);
-                    }
-                    RecItem::Agg(entry) => {
-                        let slot = match map.iter().position(|e| e == entry) {
-                            Some(i) => i as u16,
-                            None => {
-                                map.push(entry.clone());
-                                (map.len() - 1) as u16
-                            }
-                        };
-                        vals.push(Val::Fid(fid_ctx, slot));
-                    }
-                }
-            }
-            self.agg_map = map;
-            let having = if self.kw("HAVING") {
-                self.agg_mode = true;
-                let b = self.bool_or();
-                self.agg_mode = false;
-                let map = std::mem::take(&mut self.agg_map);
-                let mut map = map;
-                let h = map_rec_bool_to_fids(&mut map, &gfields, b?, fid_ctx, ctx)?;
-                self.agg_map = map;
-                Some(h)
-            } else {
-                None
-            };
-            (vals, having)
-        };
-        // ORDER BY: a WHOLE bare-name key looks at the select list
-        // first (one hit sorts on that item, two are the engine's
-        // 42702), else positions name items and everything else
-        // reads the columns (measured E1-E4); over aggregates the
-        // keys read the map, an unselected group field taking a new
-        // slot after the items (measured G28)
-        let mut outer_sort: Vec<(bool, Val)> = Vec::new();
-        if self.kw("ORDER") {
-            if !self.kw("BY") {
-                return None;
-            }
-            loop {
-                let named = match self.t.get(self.i) {
-                    Some(Tok::Ident(w)) if whole_sort_key(&self.t, self.i) => {
-                        let hits: Vec<usize> = item_names
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, n)| n.as_deref() == Some(w.as_str()))
-                            .map(|(k, _)| k)
-                            .collect();
-                        if hits.len() > 1 {
-                            return None;
-                        }
-                        hits.first().copied()
-                    }
-                    _ => None,
-                };
-                if named.is_some() {
-                    self.i += 1;
-                }
-                let key = if let Some(k) = named {
-                    col_vals.get(k).cloned()?
-                } else if aggregate {
-                    self.agg_mode = true;
-                    let k = self.val();
-                    self.agg_mode = false;
-                    k?
-                } else {
-                    self.val()?
-                };
-                // a bare integer is a POSITION in the select list;
-                // a scaled literal is no position (the general law)
-                let position = match &key {
-                    Val::Int(n) => Some(*n as i64),
-                    Val::Int64(n) => Some(*n),
-                    _ => None,
-                };
-                if matches!(key, Val::Dec(..)) {
-                    return None;
-                }
-                let key = if let Some(n) = position {
-                    let idx = usize::try_from(n).ok()?.checked_sub(1)?;
-                    col_vals.get(idx).cloned()?
-                } else if aggregate {
-                    let mut gf = Vec::new();
-                    for k in &group_keys {
-                        collect_rec_group_fields(k, &mut gf);
-                    }
-                    let map = std::mem::take(&mut self.agg_map);
-                    let mut map = map;
-                    let k =
-                        map_rec_val_to_fid(&mut map, &gf, &key, self.agg_fid_ctx, ctx)?;
-                    self.agg_map = map;
-                    k
-                } else {
-                    key
-                };
-                let descending = if self.kw("DESC") {
-                    true
-                } else {
-                    let _ = self.kw("ASC");
-                    false
-                };
-                let key = self.nulls_placement(key)?;
-                outer_sort.push((descending, key));
-                if matches!(self.t.get(self.i), Some(Tok::Comma)) {
-                    self.i += 1;
-                } else {
-                    break;
-                }
-            }
-        }
-        // the engine's subquery allocation order (SL50-SL82):
-        // collect every clause's subqueries in engine order, lay
-        // their slots from the first taken context, and rewrite every
-        // stored context through the map; the outer aggregate context
-        // lands after them all (L14, L39). With no subquery anywhere
-        // the map is the identity (plus the aggregate marker).
-        let final_ctx = self.streams.len() as u8 + self.base;
-        let slots = {
-            let mut c = SubqCollector {
-                entries: &self.agg_map,
-                slot_ctx: self.agg_fid_ctx,
-                descend_slots: aggregate,
-                seen: Vec::new(),
-                seen_slots: Vec::new(),
-                out: Vec::new(),
-            };
-            // group keys first: a key entry's clone shares its
-            // subquery's contexts, so the originals must win
-            for k in &group_keys {
-                c.val(k);
-            }
-            let group_subs = std::mem::take(&mut c.out);
-            if let Some(w) = &outer_boolean {
-                c.bool(w);
-            }
-            let where_subs = std::mem::take(&mut c.out);
-            for v in &col_vals {
-                c.val(v);
-            }
-            let item_subs = std::mem::take(&mut c.out);
-            for (_, k) in &outer_sort {
-                c.val(k);
-            }
-            let order_subs = std::mem::take(&mut c.out);
-            if let Some(h) = &outer_having {
-                c.bool(h);
-            }
-            let having_subs = std::mem::take(&mut c.out);
-            let mut slots = Vec::new();
-            for g in [where_subs, item_subs, order_subs, group_subs, having_subs] {
-                for s in g {
-                    // a union with two nested inside refuses (unprobed)
-                    slots.extend(engine_slots_subq(s)?);
-                }
-            }
-            slots
-        };
-        if aggregate || !slots.is_empty() {
-            let mut map = [0u8; 256];
-            for (i, m) in map.iter_mut().enumerate() {
-                *m = i as u8;
-            }
-            if !slots.is_empty() {
-                let minctx = slots.iter().copied().min().unwrap();
-                // contiguity backstop: the parse assigns sequentially,
-                // so anything else means the model is wrong - refuse
-                let mut sorted = slots.clone();
-                sorted.sort_unstable();
-                sorted.dedup();
-                if sorted.len() != final_ctx.saturating_sub(minctx) as usize
-                    || sorted.first() != Some(&minctx)
-                    || sorted.last() != Some(&final_ctx.saturating_sub(1))
-                {
-                    return None;
-                }
-                let mut cursor = minctx;
-                for old in &slots {
-                    map[*old as usize] = cursor;
-                    cursor = cursor.wrapping_add(1);
-                }
-            }
-            let incr = self.agg_fid_ctx;
-            if aggregate {
-                self.agg_fid_ctx = final_ctx;
-            }
-            let r = Reslot {
-                slot: map,
-                // no marker outside aggregates: map the final
-                // context onto itself (the identity)
-                incr: if aggregate { incr } else { final_ctx },
-                final_: final_ctx,
-                marker: None,
-            };
-            for v in col_vals.iter_mut() {
-                *v = reslot_rec_val(v, &r, true);
-            }
-            if let Some(h) = outer_having.as_mut() {
-                *h = reslot_rec_bool(h, &r, true);
-            }
-            for (_, k) in outer_sort.iter_mut() {
-                *k = reslot_rec_val(k, &r, true);
-            }
-            if let Some(w) = outer_boolean.as_mut() {
-                *w = reslot_rec_bool(w, &r, true);
-            }
-            for k in group_keys.iter_mut() {
-                *k = reslot_rec_val(k, &r, true);
-            }
-            for e in self.agg_map.iter_mut() {
-                *e = reslot_rec_map_entry(e, &r, true);
-            }
-            // found windows ride (entry, partition keys, sort
-            // keys, frame) - remap the values through
-            for (e, part, ord, frame) in self.win_found.iter_mut() {
-                *e = reslot_rec_map_entry(e, &r, true);
-                for v in part.iter_mut() {
-                    *v = reslot_rec_val(v, &r, true);
-                }
-                for (_, k) in ord.iter_mut() {
-                    *k = reslot_rec_val(k, &r, true);
-                }
-                if let Some((_, a, b)) = frame {
-                    for slot in [a, b] {
-                        if let Some(v) = &mut slot.1 {
-                            *v = reslot_rec_val(v, &r, true);
-                        }
-                    }
-                }
-            }
-        }
-        let outer_map = std::mem::take(&mut self.agg_map);
-        // OFFSET n ROW[S] / FETCH FIRST|NEXT n ROW[S] ONLY / ROWS m
-        // [TO n] - the standard and legacy spellings of SKIP and
-        // FIRST, same rse clauses in the same probed order
-        let mut outer_first = outer_first;
-        let mut outer_skip = outer_skip;
-        if matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "OFFSET") {
-            if outer_skip.is_some() {
-                return None;
-            }
-            self.i += 1;
-            let Some(Tok::Int(n)) = self.t.get(self.i) else {
-                return None;
-            };
-            outer_skip = Some(Val::Int(i32::try_from(*n).ok()?));
-            self.i += 1;
-            if !(matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "ROW" || w == "ROWS"))
-            {
-                return None;
-            }
-            self.i += 1;
-        }
-        if self.kw("FETCH") {
-            if outer_first.is_some() {
-                return None;
-            }
-            if !(matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "FIRST" || w == "NEXT"))
-            {
-                return None;
-            }
-            self.i += 1;
-            let Some(Tok::Int(n)) = self.t.get(self.i) else {
-                return None;
-            };
-            outer_first = Some(Val::Int(i32::try_from(*n).ok()?));
-            self.i += 1;
-            if !(matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "ROW" || w == "ROWS"))
-            {
-                return None;
-            }
-            self.i += 1;
-            if !matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "ONLY") {
-                return None;
-            }
-            self.i += 1;
-        }
-        if self.kw("ROWS") {
-            if outer_first.is_some() || outer_skip.is_some() {
-                return None;
-            }
-            let Some(Tok::Int(m)) = self.t.get(self.i) else {
-                return None;
-            };
-            let m = i32::try_from(*m).ok()?;
-            self.i += 1;
-            if matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "TO") {
-                self.i += 1;
-                let Some(Tok::Int(n)) = self.t.get(self.i) else {
-                    return None;
-                };
-                let n = i32::try_from(*n).ok()?;
-                self.i += 1;
-                outer_first = Some(Val::Add(
-                    Box::new(Val::Sub(
-                        Box::new(Val::Int(n)),
-                        Box::new(Val::Int(m)),
-                    )),
-                    Box::new(Val::Int(1)),
-                ));
-                outer_skip = Some(Val::Sub(
-                    Box::new(Val::Int(m)),
-                    Box::new(Val::Int(1)),
-                ));
-            } else {
-                outer_first = Some(Val::Int(m));
-            }
-        }
-        // the cte scopes end here: later statements must not see them
-        for (idx, st) in saved_scopes {
-            self.streams[idx] = st;
-        }
-        self.sub = saved_sub;
-        self.merge_scope = saved_scope;
-        self.agg_mode = saved_agg_mode;
-        self.rec_fid_ctxs = saved_rec_fid;
-        self.rec_col_dsc = saved_rec_dsc;
-        if plan.is_some() {
-            // the pre-pushed FROM streams (tower triples, tables,
-            // the aggregate slot) leave with the scope
-            self.streams.truncate(from_base);
-        }
-        if !self.kw("INTO") {
-            return None;
-        }
-        let mut into = Vec::new();
-        loop {
-            // the colon is OPTIONAL on a target variable: `INTO N`, `FETCH C INTO N`,
-            // `RETURNING_VALUES N` are the engine's too (measured on 2196)
-            if matches!(self.t.get(self.i), Some(Tok::Colon)) {
-                self.i += 1;
-            }
-            let Some(Tok::Ident(vn)) = self.t.get(self.i) else {
-                return None;
-            };
-            let vi = self.target(vn)?;
-            into.push(vi);
-            self.i += 1;
-            if matches!(self.t.get(self.i), Some(Tok::Comma)) {
-                self.i += 1;
-            } else {
-                break;
-            }
-        }
-        let label = self.next_label;
-        self.next_label += 1;
-        if !self.kw("DO") {
-            return None;
-        }
-        self.loop_labels.push((self.pending_loop_label.take(), label));
-        let body_opt = self.trig_stmt();
-        self.loop_labels.pop();
-        self.next_label = label; // a label is the loop DEPTH (loopLevel), not a count
-        let do_stmt = Some(Box::new(body_opt?));
-        // the cte references' FROM slots and tower triples, in
-        // reference order (slice 52); legacy is one slot, one tower
-        let (cte_slots, towers): (Vec<usize>, Vec<(u8, u8, u8)>) = if let Some(p) = &plan {
-            let mut slots = Vec::new();
-            let mut tw = Vec::new();
-            let mut j = 0usize;
-            for (k, it) in p.items.iter().enumerate() {
-                if !it.cte {
-                    continue;
-                }
-                slots.push(k);
-                tw.push((
-                    tower_idx[j].0 as u8 + self.base,
-                    tower_idx[j].1 as u8 + self.base,
-                    tower_idx[j].2 as u8 + self.base,
-                ));
-                j += 1;
-            }
-            (slots, tw)
-        } else {
-            (vec![0], vec![(secondary, ctx, anchor_ctx)])
-        };
-        Some(TrigStmt::ForSel(Box::new(ForSel {
-            label: Some(label),
-            stream: first,
-            ctx: first_ctx,
-            cursor: None,
-            lock: false,
-            joins,
-            windows: Vec::new(),
-            distinct: outer_distinct,
-            plan: None,
-            union_: None,
-            aggregate,
-            agg_ctx: self.agg_fid_ctx,
-            map: outer_map,
-            group_keys,
-            boolean: outer_boolean,
-            having: outer_having,
-            sort: outer_sort,
-            first: outer_first,
-            skip: outer_skip,
-            col_vals,
-            into,
-            do_stmt,
-            recurse: Some(RecCte {
-                ctx,
-                secondary,
-                cte_slots: cte_slots,
-                towers: towers,
-                anchor_table: table.clone(),
-                anchor_alias: format!(
-                    "\"{}\" \"{}\".\"{}\"",
-                    cte.to_ascii_uppercase(),
-                    relation_schema(&table.to_ascii_uppercase()),
-                    table.to_ascii_uppercase()
-                ),
-                anchor_ctx,
-                anchor_wher,
-                anchor_distinct,
-                anchor_first,
-                anchor_skip,
-                anchor_items,
-                rec_wher,
-                rec_first,
-                rec_skip,
-                rec_items,
-            }),
-        })))
-    }
-
-    /// An [AS] alias in the outer select over a recursion: OVER /
-    /// TO / ROW refuse beside the keywords (the engine's -104 as
-    /// one); FIRST and SKIP the engine accepts (measured G37-G48).
-    /// Shared with the FROM scan as [rec_alias_at], so a FROM the
-    /// scan plans is one the walk parses (slice 51).
-    fn rec_alias(&mut self) -> Option<Option<String>> {
-        let (r, next) = rec_alias_at(self.t, self.i);
-        self.i = next;
-        r
-    }
-
-    /// A whole-item LIST over the recursion (slice 53, measured
-    /// L1-L4/L18/L19): the table shape - DISTINCT, the value, the
-    /// separator (a written default `','` when omitted), WITHIN
-    /// GROUP's order keys reading the source rows - and FILTER's
-    /// CAST(CASE...) desugar on the VALUE (the arg unifies through
-    /// the anchor row, like parse_agg's)
-    fn rec_list_agg(&mut self) -> Option<MapEntry> {
-        self.i += 1; // (
-        let distinct = self.kw("DISTINCT");
-        let v = self.val()?;
-        let d = if matches!(self.t.get(self.i), Some(Tok::Comma)) {
-            self.i += 1;
-            self.val()?
-        } else {
-            Val::Str(",".to_string())
-        };
-        if !matches!(self.t.get(self.i), Some(Tok::RParen)) {
-            return None;
-        }
-        self.i += 1;
-        let mut order = Vec::new();
-        if self.kw("WITHIN") {
-            if !self.kw("GROUP") || !matches!(self.t.get(self.i), Some(Tok::LParen)) {
-                return None;
-            }
-            self.i += 1;
-            if !self.kw("ORDER") || !self.kw("BY") {
-                return None;
-            }
-            loop {
-                let k = self.val()?;
-                let desc = if self.kw("DESC") {
-                    true
-                } else {
-                    let _ = self.kw("ASC");
-                    false
-                };
-                let k = self.nulls_placement(k)?;
-                order.push((desc, k));
-                if matches!(self.t.get(self.i), Some(Tok::Comma)) {
-                    self.i += 1;
-                } else {
-                    break;
-                }
-            }
-            if !matches!(self.t.get(self.i), Some(Tok::RParen)) {
-                return None;
-            }
-            self.i += 1;
-        }
-        let v = if self.kw("FILTER") {
-            if !matches!(self.t.get(self.i), Some(Tok::LParen)) {
-                return None;
-            }
-            self.i += 1;
-            if !self.kw("WHERE") {
-                return None;
-            }
-            let cond = self.bool_or()?;
-            if !matches!(self.t.get(self.i), Some(Tok::RParen)) {
-                return None;
-            }
-            self.i += 1;
-            if matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "OVER") {
-                return None;
-            }
-            let d = self.unify_branches(&[&v, &Val::Null])?;
-            Val::Cast(
-                d,
-                Box::new(Val::ValueIf(
-                    Box::new(cond),
-                    Box::new(v),
-                    Box::new(Val::Null),
-                )),
-            )
-        } else {
-            v
-        };
-        Some(MapEntry::List(distinct, v, d, order))
-    }
-
-    /// A whole-item statistical aggregate over the recursion (slice
-    /// 53, measured L5-L7): blr_agg_function with the counted name,
-    /// the argument count and the arguments - the table shape. A
-    /// trailing FILTER refuses: the engine answers 42S22 itself
-    /// (measured L20)
-    fn rec_stat_agg(&mut self, name: &str) -> Option<MapEntry> {
-        self.i += 1; // (
-        let mut args = Vec::new();
-        loop {
-            args.push(self.val()?);
-            match self.t.get(self.i)? {
-                Tok::Comma => self.i += 1,
-                Tok::RParen => {
-                    self.i += 1;
-                    break;
-                }
-                _ => return None,
-            }
-        }
-        if Some(args.len()) != stat_agg_arity(name) {
-            return None;
-        }
-        Some(MapEntry::Fn(name.to_string(), args))
-    }
-
-    /// A value inside the recursive cte's scope: [<cte>.]<col> reads
-    /// fid(recurse ctx, 0) when the column is the cte's one column;
-    /// optional +/- integer literal (dialect-3 int64 arithmetic).
-    fn rec_val(&mut self, cte: &str, ctx: u8, acols: &[String]) -> Option<Val> {
-        let Some(Tok::Ident(a)) = self.t.get(self.i) else {
-            return None;
-        };
-        let a = a.clone();
-        if is_keyword(&a) {
-            return None;
-        }
-        self.i += 1;
-        let col = if a == cte && matches!(self.t.get(self.i), Some(Tok::Dot)) {
-            self.i += 1;
-            let Some(Tok::Ident(b)) = self.t.get(self.i) else {
-                return None;
-            };
-            let b = b.clone();
-            self.i += 1;
-            b
-        } else {
-            a
-        };
-        let slot = acols.iter().position(|c| *c == col)? as u16;
-        let base = Val::Fid(ctx, slot);
-        match self.t.get(self.i) {
-            Some(Tok::Plus) => {
-                self.i += 1;
-                let Some(Tok::Int(n)) = self.t.get(self.i) else {
-                    return None;
-                };
-                let n = i32::try_from(*n).ok()?;
-                self.i += 1;
-                Some(Val::Add(Box::new(base), Box::new(Val::Int(n))))
-            }
-            Some(Tok::Minus) => {
-                self.i += 1;
-                let Some(Tok::Int(n)) = self.t.get(self.i) else {
-                    return None;
-                };
-                let n = i32::try_from(*n).ok()?;
-                self.i += 1;
-                Some(Val::Sub(Box::new(base), Box::new(Val::Int(n))))
-            }
-            _ => Some(base),
-        }
-    }
-
-    /// A boolean inside the recursive tower: one comparison, left a
-    /// column of the branch's scope (anchor field or recursion fid),
-    /// right an integer literal.
-    fn rec_bool(
-        &mut self,
-        field_ctx: u8,
-        cte: &str,
-        ctx: u8,
-        acols: &[String],
-        recursive: bool,
-    ) -> Option<Bool> {
-        let left = if recursive {
-            self.rec_val(cte, ctx, acols)?
-        } else {
-            let Some(Tok::Ident(a)) = self.t.get(self.i) else {
-                return None;
-            };
-            let a = a.clone();
-            if is_keyword(&a) {
-                return None;
-            }
-            self.i += 1;
-            Val::Field(field_ctx, a)
-        };
-        let Some(Tok::Cmp(op)) = self.t.get(self.i) else {
-            return None;
-        };
-        let op = *op;
-        self.i += 1;
-        let Some(Tok::Int(n)) = self.t.get(self.i) else {
-            return None;
-        };
-        let n = i32::try_from(*n).ok()?;
-        self.i += 1;
-        Some(Bool::Cmp(op, left, Val::Int(n)))
-    }
-
     fn parse_cte(&mut self) -> Option<()> {
         loop {
             let Some(Tok::Ident(name)) = self.t.get(self.i) else {
@@ -21638,6 +19181,22 @@ impl<'a> P<'a> {
             }
             let name = name.clone();
             self.i += 1;
+            let mut listed = None;
+            if matches!(self.t.get(self.i), Some(Tok::LParen)) {
+                let mut names = Vec::new();
+                loop {
+                    let Some(Tok::Ident(c)) = self.t.get(self.i + 1) else { return None };
+                    names.push(c.clone());
+                    self.i += 2;
+                    match self.t.get(self.i)? {
+                        Tok::Comma => {}
+                        Tok::RParen => break,
+                        _ => return None,
+                    }
+                }
+                self.i += 1;
+                listed = Some(names);
+            }
             if !self.kw("AS")
                 || !matches!(self.t.get(self.i), Some(Tok::LParen))
             {
@@ -21660,7 +19219,7 @@ impl<'a> P<'a> {
                 }
                 j += 1;
             };
-            self.ctes.push((name, start, end, false));
+            self.ctes.push((name, start, end, listed, false));
             self.i = end + 1;
             if matches!(self.t.get(self.i), Some(Tok::Comma)) {
                 self.i += 1;
@@ -21726,6 +19285,27 @@ impl<'a> P<'a> {
 
     /// The slot a body may assign `name` through: a local or output variable,
     /// or an input parameter ([PARAM_SLOT]).
+    /// A name of an INTO list (the cursor on it, or on its colon - that is
+    /// OPTIONAL): a variable, or in a BEFORE trigger a column of the row
+    /// (`INTO NEW.C`: blr_field where the variable stands, measured on 2182).
+    fn into_target(&mut self) -> Option<u16> {
+        self.i += usize::from(matches!(self.t.get(self.i), Some(Tok::Colon)));
+        let Some(Tok::Ident(name)) = self.t.get(self.i) else { return None };
+        self.i += 1;
+        if name != "NEW" || !matches!(self.t.get(self.i), Some(Tok::Dot)) {
+            return self.target(name);
+        }
+        let Some(Tok::Ident(col)) = self.t.get(self.i + 1) else { return None };
+        self.i += 2;
+        let field = self.field(Some("NEW"), &col.clone())?;
+        ROW_TARGETS.with(|r| {
+            let mut r = r.borrow_mut();
+            let all = r.as_mut()?;
+            all.push(field);
+            Some(ROW_SLOT | (all.len() - 1) as u16)
+        })
+    }
+
     fn target(&self, name: &str) -> Option<u16> {
         if let Some(i) = self.local_vars.iter().position(|n| n == name) {
             return Some(i as u16);
@@ -21908,16 +19488,9 @@ impl<'a> P<'a> {
                 loop {
                     // the colon is OPTIONAL on a target variable: `INTO N`, `FETCH C INTO N`,
                     // `RETURNING_VALUES N` are the engine's too (measured on 2196)
-                    if matches!(self.t.get(self.i), Some(Tok::Colon)) {
-                        self.i += 1;
-                    }
-                    let Some(Tok::Ident(v)) = self.t.get(self.i) else {
-                        return None;
-                    };
                     let vi =
-                        self.target(v)?;
+                        self.into_target()?;
                     vars.push(vi);
-                    self.i += 1;
                     if matches!(self.t.get(self.i), Some(Tok::Comma)) {
                         self.i += 1;
                     } else {
@@ -21956,9 +19529,7 @@ impl<'a> P<'a> {
             // FOR WITH cte AS (...) SELECT ... - the cte expands as
             // a derived table at its FROM reference (probed)
             if self.kw("WITH") {
-                if self.kw("RECURSIVE") {
-                    return self.recursive_for();
-                }
+                let _ = self.kw("RECURSIVE");
                 self.parse_cte()?;
             }
             if !self.kw("SELECT") {
@@ -21977,6 +19548,7 @@ impl<'a> P<'a> {
         }
         if matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "WITH") {
             self.i += 1;
+            let _ = self.kw("RECURSIVE");
             self.parse_cte()?;
             if !self.kw("SELECT") {
                 return None;
@@ -22011,15 +19583,8 @@ impl<'a> P<'a> {
                     loop {
                         // the colon is OPTIONAL on a target variable: `INTO N`, `FETCH C INTO N`,
                         // `RETURNING_VALUES N` are the engine's too (measured on 2196)
-                        if matches!(self.t.get(self.i), Some(Tok::Colon)) {
-                            self.i += 1;
-                        }
-                        let Some(Tok::Ident(v)) = self.t.get(self.i) else {
-                            return None;
-                        };
-                        let vi = self.target(v)?;
+                        let vi = self.into_target()?;
                         vars.push(vi);
-                        self.i += 1;
                         if matches!(self.t.get(self.i), Some(Tok::Comma)) {
                             self.i += 1;
                         } else {
@@ -22108,14 +19673,7 @@ impl<'a> P<'a> {
                 loop {
                     // the colon is OPTIONAL on a target variable: `INTO N`, `FETCH C INTO N`,
                     // `RETURNING_VALUES N` are the engine's too (measured on 2196)
-                    if matches!(self.t.get(self.i), Some(Tok::Colon)) {
-                        self.i += 1;
-                    }
-                    let Some(Tok::Ident(v)) = self.t.get(self.i) else {
-                        return None;
-                    };
-                    outs.push(self.target(v)?);
-                    self.i += 1;
+                    outs.push(self.into_target()?);
                     if matches!(self.t.get(self.i), Some(Tok::Comma)) {
                         self.i += 1;
                     } else {
@@ -22309,15 +19867,8 @@ impl<'a> P<'a> {
             loop {
                 // the colon is OPTIONAL on a target variable: `INTO N`, `FETCH C INTO N`,
                 // `RETURNING_VALUES N` are the engine's too (measured on 2196)
-                if matches!(self.t.get(self.i), Some(Tok::Colon)) {
-                    self.i += 1;
-                }
-                let Some(Tok::Ident(v)) = self.t.get(self.i) else {
-                    return None;
-                };
-                let vi = self.target(v)?;
+                let vi = self.into_target()?;
                 vars.push(vi);
-                self.i += 1;
                 if matches!(self.t.get(self.i), Some(Tok::Comma)) {
                     self.i += 1;
                 } else {
@@ -22458,11 +20009,19 @@ impl<'a> P<'a> {
             }
             // INSERT ... SELECT: a marks-stamped FOR loop over the
             // source rse - the source stream numbers FIRST (probed)
+            let with = self.kw("WITH");
+            if with {
+                let _ = self.kw("RECURSIVE");
+                self.parse_cte()?;
+            }
             if self.kw("SELECT") {
                 // the source is any select; its streams number first
                 self.insert_src = true;
                 let src = self.select_stmt(false);
                 self.insert_src = false;
+                if with && std::mem::take(&mut self.ctes).iter().any(|c| !c.4) {
+                    return None;
+                }
                 let Some(TrigStmt::ForSel(src)) = src else { return None };
                 if src.col_vals.len() != cols.len() {
                     return None;
@@ -23250,7 +20809,8 @@ impl<'a> P<'a> {
                 return Some(TrigStmt::Assign(from, Val::Null));
             }
         }
-        // NEW.col = <value>;
+        // [:]NEW.col = <value>;
+        self.i += usize::from(matches!(self.t.get(self.i), Some(Tok::Colon)));
         let Some(Tok::Ident(q)) = self.t.get(self.i) else {
             return None;
         };
@@ -23302,6 +20862,11 @@ pub fn compile_default(sql: &str) -> Option<Vec<u8>> {
         union_branch: false,
         cursor_src: None,
         cursor_columns: Vec::new(),
+            item_names: Vec::new(),
+            more: &recursive_members(&toks),
+            itself: None,
+            open_ctes: Vec::new(),
+            fid_types: Default::default(),
         var_dscs: Default::default(),
         no_bare: false,
         written: None,
@@ -23319,8 +20884,6 @@ pub fn compile_default(sql: &str) -> Option<Vec<u8>> {
             pending_loop_label: None,
         proc: None,
         agg_fid_ctx: 1,
-        rec_fid_ctxs: Vec::new(),
-        rec_col_dsc: Vec::new(),
         domain_value: false,
         cursors: Vec::new(),
         cursor_decls: Vec::new(),
@@ -23425,6 +20988,11 @@ fn compile_computed_in(sql: &str, table: &str) -> Option<Vec<u8>> {
         union_branch: false,
         cursor_src: None,
         cursor_columns: Vec::new(),
+            item_names: Vec::new(),
+            more: &recursive_members(&toks),
+            itself: None,
+            open_ctes: Vec::new(),
+            fid_types: Default::default(),
         var_dscs: Default::default(),
         no_bare: false,
         written: None,
@@ -23442,8 +21010,6 @@ fn compile_computed_in(sql: &str, table: &str) -> Option<Vec<u8>> {
             pending_loop_label: None,
         proc: None,
         agg_fid_ctx: 1,
-        rec_fid_ctxs: Vec::new(),
-        rec_col_dsc: Vec::new(),
         domain_value: false,
         cursors: Vec::new(),
         cursor_decls: Vec::new(),
@@ -23533,6 +21099,11 @@ pub fn compile_index_condition(sql: &str) -> Option<Vec<u8>> {
         union_branch: false,
         cursor_src: None,
         cursor_columns: Vec::new(),
+            item_names: Vec::new(),
+            more: &recursive_members(&toks),
+            itself: None,
+            open_ctes: Vec::new(),
+            fid_types: Default::default(),
         var_dscs: Default::default(),
         no_bare: false,
         written: None,
@@ -23550,8 +21121,6 @@ pub fn compile_index_condition(sql: &str) -> Option<Vec<u8>> {
             pending_loop_label: None,
         proc: None,
         agg_fid_ctx: 1,
-        rec_fid_ctxs: Vec::new(),
-        rec_col_dsc: Vec::new(),
         domain_value: false,
         cursors: Vec::new(),
         cursor_decls: Vec::new(),
@@ -23650,6 +21219,11 @@ fn compile_check_inner(sql: &str, table: &str) -> Option<Vec<u8>> {
         union_branch: false,
         cursor_src: None,
         cursor_columns: Vec::new(),
+            item_names: Vec::new(),
+            more: &recursive_members(&toks),
+            itself: None,
+            open_ctes: Vec::new(),
+            fid_types: Default::default(),
         var_dscs: Default::default(),
         no_bare: false,
         written: None,
@@ -23667,8 +21241,6 @@ fn compile_check_inner(sql: &str, table: &str) -> Option<Vec<u8>> {
             pending_loop_label: None,
         proc: None,
         agg_fid_ctx: 1,
-        rec_fid_ctxs: Vec::new(),
-        rec_col_dsc: Vec::new(),
         domain_value: false,
         cursors: Vec::new(),
         cursor_decls: Vec::new(),
@@ -23984,6 +21556,11 @@ pub fn compile_validation(sql: &str) -> Option<Vec<u8>> {
         union_branch: false,
         cursor_src: None,
         cursor_columns: Vec::new(),
+            item_names: Vec::new(),
+            more: &recursive_members(&toks),
+            itself: None,
+            open_ctes: Vec::new(),
+            fid_types: Default::default(),
         var_dscs: Default::default(),
         no_bare: false,
         written: None,
@@ -24001,8 +21578,6 @@ pub fn compile_validation(sql: &str) -> Option<Vec<u8>> {
             pending_loop_label: None,
         proc: None,
         agg_fid_ctx: 1,
-        rec_fid_ctxs: Vec::new(),
-        rec_col_dsc: Vec::new(),
         domain_value: true,
         cursors: Vec::new(),
         cursor_decls: Vec::new(),
@@ -24115,6 +21690,7 @@ pub fn set_trigger_functions(funcs: Vec<(String, usize, usize)>) {
 fn compile_trigger_rows(sql: &str, row: bool) -> Option<Vec<u8>> {
     let r = compile_trigger_rows_inner(sql, row);
     TRIG_REL.with(|t| *t.borrow_mut() = None);
+    ROW_TARGETS.with(|t| *t.borrow_mut() = None);
     let debug = end_source();
     TRIG_DEBUG.with(|t| *t.borrow_mut() = debug);
     r
@@ -24160,6 +21736,11 @@ fn compile_trigger_rows_inner(sql: &str, row: bool) -> Option<Vec<u8>> {
         union_branch: false,
         cursor_src: None,
         cursor_columns: Vec::new(),
+            item_names: Vec::new(),
+            more: &recursive_members(&toks),
+            itself: None,
+            open_ctes: Vec::new(),
+            fid_types: Default::default(),
         var_dscs: Default::default(),
         no_bare: false,
         written: None,
@@ -24177,8 +21758,6 @@ fn compile_trigger_rows_inner(sql: &str, row: bool) -> Option<Vec<u8>> {
             pending_loop_label: None,
         proc: None,
         agg_fid_ctx: 1,
-        rec_fid_ctxs: Vec::new(),
-        rec_col_dsc: Vec::new(),
         domain_value: false,
         cursors: Vec::new(),
         cursor_decls: Vec::new(),
@@ -24215,9 +21794,11 @@ fn compile_trigger_rows_inner(sql: &str, row: bool) -> Option<Vec<u8>> {
         }
         _ => return None,
     }
-    if !(p.kw("BEFORE") || p.kw("AFTER")) {
+    let before = p.kw("BEFORE");
+    if !(before || p.kw("AFTER")) {
         return None;
     }
+    ROW_TARGETS.with(|t| *t.borrow_mut() = (row && before).then(Vec::new));
     // one or more events: INSERT [OR UPDATE [OR DELETE]] - the event
     // list, like the rest of the header, leaves no BLR trace
     loop {
@@ -24597,7 +22178,9 @@ fn compile_routine_full_inner(
     let trimmed = sql.trim().trim_end_matches(';');
     let toks = lex(trimmed)?;
     begin_source(trimmed, &toks);
+    let more = recursive_members(&toks);
     let mut p = P::fresh(&toks);
+    p.more = &more;
     if let Some((pkn, mems)) = pkg {
         // a PACKAGE BODY member: sibling members resolve unqualified
         p.package = Some(pkn.to_string());
@@ -25378,6 +22961,19 @@ mod tests {
     /// SECOND oracle - procedure bodies hold what views cannot:
     /// ORDER BY); the gate re-verifies against a live engine
     fn pin_proc(sql: &str, want_hex: &str) {
+        // (a recursion's columns have types: the tables are known)
+        if sql.contains("WITH RECURSIVE") {
+            let int = |names: &[&str]| {
+                let int = TypeSpec { blr_type: blr::LONG, length: 4, scale: 0, charset: None };
+                names.iter().map(|n| (n.to_string(), Some(int.clone()))).collect::<Vec<_>>()
+            };
+            set_catalog_typed(vec![
+                ("T".into(), int(&["ID", "AMT", "A"])),
+                ("EMPLOYEE".into(), int(&["EMP_NO", "DEPT_ID", "SALARY"])),
+                ("SRC".into(), int(&["ID", "AMT"])),
+                ("U".into(), int(&["UID"])),
+            ]);
+        }
         assert_eq!(
             compile_procedure_hex(sql).as_deref(),
             Some(want_hex),
@@ -27075,9 +24671,6 @@ mod tests {
             "CREATE PROCEDURE X RETURNS (R1 INTEGER) AS BEGIN FOR WITH RECURSIVE NUMS AS (SELECT EMP_NO FROM EMPLOYEE WHERE EMP_NO = 1 UNION ALL SELECT NUMS.EMP_NO + 1 FROM NUMS WHERE NUMS.EMP_NO < 6) SELECT SRC.ID FROM NUMS A, SRC, SRC WHERE SRC.ID = 1 AND A.EMP_NO > 1 INTO :R1 DO SUSPEND; END",
             // a qualified star over two answers: the engine's 42702 too
             "CREATE PROCEDURE X RETURNS (R1 INTEGER, R2 INTEGER) AS BEGIN FOR WITH RECURSIVE NUMS AS (SELECT EMP_NO FROM EMPLOYEE WHERE EMP_NO = 1 UNION ALL SELECT NUMS.EMP_NO + 1 FROM NUMS WHERE NUMS.EMP_NO < 6) SELECT SRC.* FROM NUMS A, EMPLOYEE SRC, SRC WHERE A.EMP_NO > 1 INTO :R1, :R2 DO SUSPEND; END",
-            // ON TRUE over twins: the engine answers - boolean
-            // literals are a shared gap (the plain path refuses too)
-            "CREATE PROCEDURE X RETURNS (R1 INTEGER) AS BEGIN FOR WITH RECURSIVE NUMS AS (SELECT EMP_NO FROM EMPLOYEE WHERE EMP_NO = 1 UNION ALL SELECT NUMS.EMP_NO + 1 FROM NUMS WHERE NUMS.EMP_NO < 6) SELECT A.EMP_NO FROM NUMS A JOIN NUMS B ON TRUE INTO :R1 DO SUSPEND; END",
             // NATURAL beside the cte: the general path's shared gap -
             // the engine answers
             "CREATE PROCEDURE X RETURNS (R1 INTEGER) AS BEGIN FOR WITH RECURSIVE NUMS AS (SELECT EMP_NO FROM EMPLOYEE WHERE EMP_NO = 1 UNION ALL SELECT NUMS.EMP_NO + 1 FROM NUMS WHERE NUMS.EMP_NO < 6) SELECT A.EMP_NO FROM NUMS A NATURAL JOIN NUMS B INTO :R1 DO SUSPEND; END",

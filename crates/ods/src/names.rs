@@ -173,10 +173,27 @@ pub fn row_reads_like_sql(row: &[Value], descs: &[Descriptor]) -> bool {
     })
 }
 
-/// A statement with its quoted names guarded; `None` where none needs it.
-/// Literals and comments stay as they are.
+/// The q-string whose quote is at `quote` (`q'{it's}'`): where its text is,
+/// and the place after it. `None` where it never closes.
+pub fn q_string(sql: &str, quote: usize) -> Option<(std::ops::Range<usize>, usize)> {
+    let open = sql.get(quote + 1..)?.chars().next().filter(|c| !c.is_whitespace())?;
+    let close = match open {
+        '{' => '}',
+        '(' => ')',
+        '[' => ']',
+        '<' => '>',
+        c => c,
+    };
+    let start = quote + 1 + open.len_utf8();
+    let end = start + sql[start..].find(&format!("{close}'"))?;
+    Some((start..end, end + close.len_utf8() + 1))
+}
+
+/// A statement with its quoted names guarded, and the quotes inside a
+/// q-string, which would end it where a statement is taken apart; `None`
+/// where none needs it. Other literals and comments stay as they are.
 pub fn guard_sql(sql: &str) -> Option<String> {
-    if !sql.contains('"') {
+    if !sql.contains('"') && !sql.contains("q'") && !sql.contains("Q'") {
         return None;
     }
     let b = sql.as_bytes();
@@ -187,15 +204,14 @@ pub fn guard_sql(sql: &str) -> Option<String> {
             b'\'' => {
                 // q'{..}' ends at its own bracket
                 let alone = |at: usize| at == 0 || !(b[at - 1].is_ascii_alphanumeric() || matches!(b[at - 1], b'_' | b'$'));
-                if i > 0 && matches!(b[i - 1], b'q' | b'Q') && alone(i - 1) && b.get(i + 1).is_some_and(u8::is_ascii) {
-                    let close = match b[i + 1] {
-                        b'{' => b'}',
-                        b'(' => b')',
-                        b'[' => b']',
-                        b'<' => b'>',
-                        c => c,
-                    };
-                    i = b[i + 2..].windows(2).position(|w| w == [close, b'\'']).map_or(b.len(), |n| i + n + 4);
+                if i > 0 && matches!(b[i - 1], b'q' | b'Q') && alone(i - 1) {
+                    let Some((text, end)) = q_string(sql, i) else { break };
+                    if sql[text.clone()].contains('\'') {
+                        out.push_str(&sql[from..text.start]);
+                        out.extend(sql[text.clone()].chars().map(|c| if c == '\'' { guarded(c) } else { c }));
+                        from = text.end;
+                    }
+                    i = end;
                 } else {
                     i = b[i + 1..].iter().position(|c| *c == b'\'').map_or(b.len(), |n| i + n + 2);
                 }
@@ -259,6 +275,11 @@ mod tests {
         let g = guard_sql(sql).unwrap();
         assert!(g.contains("'x.y', t.\"") && g.contains("/* \"e.f\" */"));
         assert_eq!(g.matches('.').count(), 3);
+        assert_eq!(bare(&g), sql);
+        assert_eq!(guard_sql(&g), None);
+        let sql = "select q'{it's}', Q'\u{394}a''b\u{394}', q'[x]', 'q''{y}' from t";
+        let g = guard_sql(sql).unwrap();
+        assert_eq!(g.matches('\'').count(), 10);
         assert_eq!(bare(&g), sql);
         assert_eq!(guard_sql(&g), None);
     }

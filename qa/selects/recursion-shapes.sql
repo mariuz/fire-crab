@@ -1,0 +1,18 @@
+create table t1(id int, p int, s varchar(10)); create table t2(id int, r int); commit; insert into t1 values(1,null,'a'); insert into t1 values(2,1,'b'); insert into t1 values(3,2,'c'); insert into t1 values(4,1,'d'); insert into t2 values(1,5); insert into t2 values(3,6); commit;
+create view r1 as with recursive n as (select id, p, 0 l, s from t1 where p is null union all select t.id, t.p, n.l+1, t.s from n join t1 t on t.p = n.id) select * from n;
+create view r2 as with recursive n as (select t.id, x.r from t1 t left join t2 x on x.id=t.id where p is null union all select t.id, n.r+1 from t1 t, n where t.p = n.id and t.s <> 'd') select n.r, n.id, t2.r r2 from n left join t2 on t2.id = n.id;
+create view r4 as with recursive n(a, b) as (select id, cast(s as varchar(20)) from t1 where p is null union all select t.id, n.b || t.s from t1 t inner join n on t.p = n.a) select a, b from n q where q.a > 0 order by b;
+create view r5 as with recursive n as (select 1 i from rdb$database union all select n.i+1 from n where n.i < 4), m as (select n.i, row_number() over(order by n.i desc) rn from n), k as (select * from m where rn > 1) select k.i, k.rn, t1.s from k join t1 on t1.id = k.i;
+create view r6 as with recursive n as (select 1 i from rdb$database union all select n.i+1 from n where n.i < 4) select a.i, b.i j from n a join n b on b.i = a.i+1;
+create view r8 as with recursive n as (select 1 i from rdb$database union all select i+1 from n where exists(select * from t1 where t1.id = n.i)) select i from n union all select id from t1;
+create view r9 as with m as (select id, count(*) c from t1 group by id), k as (select m.id, m.c*2 d from m join t2 on t2.id=m.id) select d+1 e, id from k;
+create view s1 as select x.y, x.z from (select a.id+1 y, a.q z from (select id, r q from t2) a) x;
+create view s3 as with m as (select id, r from t2) select q.r, q.id from m q;
+create view s4 as with m as (select id, count(*) c from t1 group by id) select q.c, q.id from m q join m w on w.id=q.id;
+create view s2 as select * from (select id from t1 union select a.id from (select id, count(*) c from t2 group by id) a) x join (select max(id) m from t1) y on y.m >= x.id;
+commit;
+select * from r1; select * from s3; select * from s4; select * from r2; select * from r4; select * from r5 order by 1; select * from r6; select * from r8; select * from r9; select * from s1; select * from s2;
+set list on; set blob all;
+select rdb$relation_name, rdb$view_blr from rdb$relations where rdb$system_flag=0 order by 1;
+select rdb$view_name, rdb$relation_name, rdb$context_name, rdb$view_context from rdb$view_relations order by 1,4;
+select rf.rdb$relation_name, rf.rdb$field_name, f.rdb$field_type, f.rdb$field_length, f.rdb$field_scale, f.rdb$computed_blr, rf.rdb$base_field,rf.rdb$view_context from rdb$relation_fields rf join rdb$fields f on f.rdb$field_name=rf.rdb$field_source where rf.rdb$system_flag=0 and rf.rdb$relation_name not starting 'T' order by 1, rf.rdb$field_position;

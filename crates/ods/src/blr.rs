@@ -271,7 +271,7 @@ fn verb_format(verb: u8) -> Option<(&'static str, &'static [Op])> {
         182 => ("strlen", &[Byte, Line, Verb]),
         183 => ("trim", &[Byte, ByteOptVerb, Verb]),
         184 => ("init_variable", &[Word, Line]),
-        185 => ("recurse", &[Byte, Byte, Line, Union]),
+        185 => ("recurse", &[Byte, Byte, Byte, Line, Union]),
         186 => ("sys_function", &[Byte, Literal, Byte, Line, Args]),
         187 => ("auto_trans", &[Byte, Line, Verb]),
         188 => ("similar", &[Line, Verb, Verb, Indent, ByteOptVerb]),

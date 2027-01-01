@@ -9,6 +9,9 @@ keywords.workspace = true
 categories.workspace = true
 description = "SQL -> BLR: the conversion of Firebird's src/dsql/, differentially tested against RDB$VIEW_BLR"
 
+[dependencies]
+fire-crab-ods.workspace = true
+
 [[bin]]
 name = "fcdsql"
 path = "src/main.rs"

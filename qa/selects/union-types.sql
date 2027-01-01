@@ -1,0 +1,14 @@
+create table t1(id int, s varchar(10), n numeric(10,2)); create table t2(id int, s varchar(20), n numeric(18,2)); create table t3(id bigint, s char(5)); commit;
+insert into t1 values(1,'a',1.5); insert into t1 values(4,'d',2.5); insert into t2 values(2,'b', 3.25); insert into t3 values(3,'c'); commit;
+create view x1 as select s from t1 union all select s from t3;
+create view x2 as select max(s) s from t1 union all select s from t3;
+create view x3 as select max(s) s from t1 union all select s from t1;
+create view x4 as select row_number() over(order by id) s from t1 union all select id from t3;
+create view x5 as select (select max(id) from t2) as q from t1 union all select id from t3;
+create view x6 as select (select max(id) from t2) as q from t1 union all select id from t1;
+create view x7 as select count(*)*2 c from t1 union all select 1 from t3;
+create view x8 as select count(*) c from t1 a left join t2 b on a.id=b.id group by a.s union all select id c from t3;
+create view x9 as select sum(n) c from t1 union all select n from t2;
+create view xa as select a.id c from t1 a where a.id in (select id from t1) group by a.id union all select id c from t3 where id > (select min(id) from t1);
+commit; set blob all;
+select rdb$relation_name as name, rdb$view_blr from rdb$relations where rdb$view_blr is not null and rdb$system_flag=0 order by 1;

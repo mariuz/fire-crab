@@ -2317,3 +2317,51 @@ mod tests {
         assert!(!cvt_double_scale_out_of_range("1.5"));
     }
 }
+
+/// Is a number's text past DOUBLE PRECISION, so that the engine's lexer makes
+/// it a DECFLOAT(34) literal: its digits past a BIGINT, its exponent past 308,
+/// or the value they make (`Parser::yylexAux`).
+pub fn literal_is_decimal(text: &str) -> bool {
+    let body = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let (mantissa, exponent) = body.split_once(['e', 'E']).unwrap_or((body, "0"));
+    let (whole, part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{whole}{part}");
+    if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let digits = digits.trim_start_matches('0');
+    let Ok(number) = (if digits.is_empty() { Ok(0) } else { digits.parse::<i64>() }) else {
+        return digits != "9223372036854775808";
+    };
+    let (down, exponent) = match exponent.strip_prefix('-') {
+        Some(e) => (true, e),
+        None => (false, exponent.strip_prefix('+').unwrap_or(exponent)),
+    };
+    let Ok(exponent) = exponent.parse::<i32>() else {
+        return exponent.bytes().all(|c| c.is_ascii_digit());
+    };
+    if exponent > 308 {
+        return true;
+    }
+    let scale = part.len() as i32;
+    !down && exponent > scale && number as f64 > f64::MAX / 10f64.powi(exponent - scale)
+}
+
+/// The value of an exact literal past BIGINT as its BLR holds it: digits with
+/// a point, or `0X` and up to 32 hex digits, which wrap to a negative number.
+pub fn int128_literal(text: &str) -> Option<i128> {
+    if let Some(hex) = text.strip_prefix("0X") {
+        return u128::from_str_radix(hex, 16).ok().map(|v| v as i128);
+    }
+    text.replace('.', "").parse().ok()
+}
+
+/// `0x..` as the engine reads it: up to eight digits an INTEGER, up to sixteen
+/// a BIGINT, each by its bits, and more an INT128 (None here).
+pub fn hex_literal(digits: &str) -> Option<i64> {
+    match digits.len() {
+        1..=8 => u32::from_str_radix(digits, 16).ok().map(|v| i64::from(v as i32)),
+        9..=16 => u64::from_str_radix(digits, 16).ok().map(|v| v as i64),
+        _ => None,
+    }
+}

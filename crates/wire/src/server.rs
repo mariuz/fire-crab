@@ -20154,6 +20154,8 @@ enum DefaultVal {
     /// 1500 '-99999999999999999999' 4C, `NUMERIC(38,2) DEFAULT
     /// 12345678901234567890.12` 1A FE and the text with its point)
     Int128(i128, i8),
+    /// a number past DOUBLE PRECISION: `blr_dec128` and its text
+    Decimal(String),
     /// an approximate literal - one with an exponent: `blr_double` and
     /// the literal's TEXT (measured: `DEFAULT 1e2` is 05 15 1B 0300
     /// '1e2' 4C), converted into the column when it is bound
@@ -20211,6 +20213,11 @@ struct SessionCtx<'a> {
 /// Decode a stored `RDB$DEFAULT_VALUE` BLR into a [DefaultVal]. None =
 /// a shape this server cannot evaluate (a full expression) - the
 /// INSERT then refuses when the column is omitted.
+/// A number's text as a DECFLOAT(34).
+fn decimal_value(text: &str) -> Option<Value> {
+    fire_crab_ods::decfloat::parse(text).map(|d| Value::DecFloat34(fire_crab_ods::decfloat::dec_to_bits(&d)))
+}
+
 fn decode_default_blr(b: &[u8]) -> Option<DefaultVal> {
     let b = &*fire_crab_ods::blr::without_flags(b);
     if b.first() != Some(&5) {
@@ -20242,7 +20249,14 @@ fn decode_default_blr(b: &[u8]) -> Option<DefaultVal> {
                 if -(frac as i32) != scale as i32 {
                     return None;
                 }
-                DefaultVal::Int128(text.replace('.', "").parse().ok()?, scale)
+                DefaultVal::Int128(fire_crab_ods::decfloat::int128_literal(text)?, scale)
+            }
+            // blr_dec128: u16 length, the literal's text
+            25 => {
+                let n = u16::from_le_bytes(b.get(3..5)?.try_into().ok()?) as usize;
+                let text = std::str::from_utf8(b.get(5..5 + n)?).ok()?;
+                fire_crab_ods::decfloat::parse(text)?;
+                DefaultVal::Decimal(text.to_string())
             }
             // blr_double: u16 length, the literal's text
             27 => {
@@ -20567,6 +20581,7 @@ fn update_default_setval(
         Some(DefaultVal::Int(v, sc)) => WireParam::Int(v, sc),
         Some(DefaultVal::Int128(v, sc)) => WireParam::Int128(v, sc),
         Some(DefaultVal::Double(f)) => WireParam::Double(f),
+        Some(DefaultVal::Decimal(t)) => WireParam::Text(t),
         Some(DefaultVal::Bool(b)) => WireParam::Bool(b),
         Some(DefaultVal::Date(v)) => WireParam::Date(v),
         Some(DefaultVal::Time(v)) => WireParam::Time(v),
@@ -21906,6 +21921,7 @@ fn default_as_value(d: &DefaultVal, ctx: &SessionCtx) -> Option<Value> {
         DefaultVal::Int(v, s) => Value::Scaled(*v, *s),
         DefaultVal::Int128(v, s) => Value::Int128(*v, *s),
         DefaultVal::Double(f) => Value::Double(*f),
+        DefaultVal::Decimal(t) => decimal_value(t)?,
         DefaultVal::Bool(b) => Value::Bool(*b),
         DefaultVal::Text(t) => Value::Text(t.clone()),
         DefaultVal::Null => Value::Null,
@@ -22049,6 +22065,7 @@ fn default_wire_param(d: &DefaultVal, ctx: &SessionCtx) -> Option<WireParam> {
         DefaultVal::Int(v, s) => WireParam::Int(*v, *s),
         DefaultVal::Int128(v, s) => WireParam::Int128(*v, *s),
         DefaultVal::Double(f) => WireParam::Double(*f),
+        DefaultVal::Decimal(t) => WireParam::Text(t.clone()),
         DefaultVal::Bool(b) => WireParam::Bool(*b),
         DefaultVal::Text(t) => WireParam::Text(t.clone()),
         DefaultVal::Null => WireParam::Null,
@@ -24705,7 +24722,7 @@ fn check_predicates_uncached(
         let bytes = read_source_blob(db, r, n)?;
         // an engine-built CHECK source may carry comments the predicate
         // parser does not know (review-caught)
-        let text = strip_sql_comments(&String::from_utf8(bytes).ok()?);
+        let text = stored_condition(&String::from_utf8(bytes).ok()?);
         if !sources.iter().any(|(s, _)| *s == text) {
             sources.push((text, trig));
         }
@@ -24726,6 +24743,13 @@ fn check_predicates_uncached(
         out.push(TableCheck { constraint, trigger, pred: p, live, view: None, unseen: Vec::new() });
     }
     Some(out)
+}
+
+/// The source of a stored condition for the parsers: no comments, and a
+/// q-string or a hex number as the plain literal it is.
+fn stored_condition(source: &str) -> String {
+    let spelled = rewrite_alt_literals(source, None);
+    strip_sql_comments(spelled.as_deref().unwrap_or(source))
 }
 
 /// `<table>.` taken off every column so qualified, outside literals.
@@ -25046,7 +25070,7 @@ fn domain_check_predicates_uncached(
         // cannot be known here - refuse the statement, never bypass
         let (r, n) = (*vsrc)?;
         let bytes = read_source_blob(db, r, n)?;
-        let text = strip_sql_comments(&String::from_utf8(bytes).ok()?);
+        let text = stored_condition(&String::from_utf8(bytes).ok()?);
         // the engine TRANSLITERATES the source to the DDL connection's
         // charset LOSSILY ('?' for an unmappable character) while its
         // BLR keeps the real bytes and is what it enforces: a '?'
@@ -31696,7 +31720,8 @@ fn entry_strip_comments(text: &str) -> String {
 fn rewrite_alt_literals(sql: &str, enc: Option<u8>) -> Option<String> {
     INTRODUCED_OCTETS.with(|s| s.borrow_mut().clear());
     INTRODUCED_SRC_UP.with(|s| *s.borrow_mut() = sql.to_ascii_uppercase());
-    if !sql.contains('_') && !sql.contains("q'") && !sql.contains("Q'") {
+    let hex = sql.contains("0x") || sql.contains("0X");
+    if !hex && !sql.contains('_') && !sql.contains("q'") && !sql.contains("Q'") {
         return None;
     }
     let b = sql.as_bytes();
@@ -31737,6 +31762,17 @@ fn rewrite_alt_literals(sql: &str, enc: Option<u8>) -> Option<String> {
                 continue;
             }
         }
+        if hex && word_start && c == b'0' && (i == 0 || b[i - 1] != b'.') {
+            if let Some((spelled, end)) = hex_number_at(sql, i) {
+                if out.ends_with('-') {
+                    out.push(' ');
+                }
+                out.push_str(&spelled);
+                changed = true;
+                i = end;
+                continue;
+            }
+        }
         if word_start && c == b'_' {
             if let Some((spelled, end)) = introduced_literal_at(sql, i, enc) {
                 out.push_str(&spelled);
@@ -31750,6 +31786,26 @@ fn rewrite_alt_literals(sql: &str, enc: Option<u8>) -> Option<String> {
         i += n;
     }
     changed.then_some(out)
+}
+
+/// `0xF0000000` at `i` as the number it is, and the place after it. None for
+/// one whose decimal spelling would be of a narrower type.
+fn hex_number_at(sql: &str, i: usize) -> Option<(String, usize)> {
+    let digits = sql.get(i..).and_then(|s| s.strip_prefix("0x").or(s.strip_prefix("0X")))?;
+    let digits = &digits[..digits.bytes().take_while(u8::is_ascii_hexdigit).count()];
+    let end = i + 2 + digits.len();
+    if digits.is_empty() || sql.as_bytes().get(end).is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$')) {
+        return None;
+    }
+    let text = match fire_crab_ods::decfloat::hex_literal(digits) {
+        Some(n) if digits.len() <= 8 || i32::try_from(n).is_err() => n.to_string(),
+        Some(_) => return None,
+        None => {
+            let n = fire_crab_ods::decfloat::int128_literal(&format!("0X{digits}"))?;
+            i64::try_from(n).is_err().then(|| n.to_string())?
+        }
+    };
+    Some((text, end))
 }
 
 /// The index just past the quoted span opening at `i` (a doubled quote
@@ -31771,30 +31827,11 @@ fn quoted_span_end(b: &[u8], i: usize) -> usize {
 }
 
 /// The text of the q-string opening at `i` (`b[i]` is the q, `b[i + 1]`
-/// the quote) and the index just past it; None where it never closes
-/// or its delimiter is not a plain ASCII character.
+/// the quote) and the index just past it; None where it never closes.
 fn q_string_at(sql: &str, i: usize) -> Option<(String, usize)> {
-    let b = sql.as_bytes();
-    let open = *b.get(i + 2)?;
-    if !open.is_ascii() || open.is_ascii_whitespace() {
-        return None;
-    }
-    let close = match open {
-        b'(' => b')',
-        b'[' => b']',
-        b'{' => b'}',
-        b'<' => b'>',
-        c => c,
-    };
-    let start = i + 3;
-    let mut k = start;
-    while k + 1 < b.len() {
-        if b[k] == close && b[k + 1] == b'\'' {
-            return Some((sql[start..k].to_string(), k + 2));
-        }
-        k += 1;
-    }
-    None
+    let quote = Some(i + 1).filter(|q| sql.as_bytes().get(*q) == Some(&b'\''))?;
+    let (text, end) = fire_crab_ods::names::q_string(sql, quote)?;
+    Some((fire_crab_ods::names::bare(&sql[text]).into_owned(), end))
 }
 
 /// The typed spelling of the introduced literal opening at `i` (`b[i]`
@@ -34325,7 +34362,7 @@ fn plan_create_trigger_dsql(sql: &str, db: &Option<Database>) -> Option<(Plan, V
         format!("\"{}\"", table.replace('"', "\"\""))
     };
     let body_text = expand_listless_inserts(&s[as_kw..], dbr)?;
-    let synth = format!("CREATE TRIGGER X FOR {} BEFORE INSERT {}", quoted, body_text);
+    let synth = format!("CREATE TRIGGER X FOR {} {} INSERT {}", quoted, if before { "BEFORE" } else { "AFTER" }, body_text);
     // the trigger's own table stands QUOTED in that text, which the
     // catalog's scan for names passes over: named once more, bare
     fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, &format!("{} {}", table, synth)));
@@ -38176,6 +38213,8 @@ fn parse_exception_stmt(sql: &str, lead: &str) -> Option<(String, String)> {
     }
     let after = exc + "EXCEPTION".len();
     let q = s[after..].find('\'')? + after;
+    // (`q'{..}'` begins at its letter)
+    let q = if s[..q].ends_with([' ', '"']) { q } else { q - usize::from(s[..q].ends_with(['q', 'Q'])) };
     // ONE identifier: [unquote_ident] takes a bare span whole, and
     // `create exception e3 x 'y'` / `create exception if exists e2 'y'`
     // (each -104 "Token unknown" on 2182) created "E3 X" / "IF EXISTS E2"
@@ -38356,6 +38395,34 @@ fn num_literal_default_blr(lit: &str) -> Option<Vec<u8>> {
 /// TABLE and ALTER TABLE ADD alike, with a bare 42000.
 fn wide_literal_default_blr(lit: &str) -> Option<Vec<u8>> {
     let body = lit.strip_prefix('-').or_else(|| lit.strip_prefix('+')).unwrap_or(lit);
+    // `0xF0000000`, by its bits
+    if let Some(digits) = body.strip_prefix("0x").or(body.strip_prefix("0X")) {
+        if digits.is_empty() || digits.len() > 32 || !digits.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        return match fire_crab_ods::decfloat::hex_literal(digits) {
+            Some(n) => {
+                let n = if lit.starts_with('-') { n.checked_neg()? } else { n };
+                match i32::try_from(n) {
+                    Ok(n) => Some(fire_crab_ods::ddl::num_default_blr(n, 0)),
+                    Err(_) => Some([&[5u8, 21, 16, 0][..], &n.to_le_bytes(), &[76]].concat()),
+                }
+            }
+            None if body.len() == lit.len() => {
+                let text = format!("0X{digits}");
+                Some([&[5u8, 21, 26, 0][..], &(text.len() as u16).to_le_bytes(), text.as_bytes(), &[76]].concat())
+            }
+            None => None,
+        };
+    }
+    // a number past DOUBLE PRECISION is a blr_dec128 of its text
+    let decimal = |lit: &str| {
+        fire_crab_ods::decfloat::parse(lit)?;
+        Some([&[5u8, 21, 25][..], &u16::try_from(lit.len()).ok()?.to_le_bytes(), lit.as_bytes(), &[76]].concat())
+    };
+    if body.contains(['e', 'E']) && fire_crab_ods::decfloat::literal_is_decimal(body) {
+        return decimal(lit);
+    }
     if let Some((m, e)) = body.split_once(['e', 'E']) {
         // an approximate literal: digits[.digits] e [+-]digits
         let (mi, mf) = m.split_once('.').unwrap_or((m, ""));
@@ -38382,8 +38449,9 @@ fn wide_literal_default_blr(lit: &str) -> Option<Vec<u8>> {
         return None;
     }
     let scale = i8::try_from(frac.len()).ok()?.checked_neg()?;
-    let mag: i128 = format!("{}{}", int_part, frac).parse().ok()?;
-    let mantissa = if neg { -mag } else { mag };
+    let Ok(mantissa) = format!("{}{}{}", if neg { "-" } else { "" }, int_part, frac).parse::<i128>() else {
+        return decimal(lit);
+    };
     if let Ok(v) = i64::try_from(mantissa) {
         let mut b = vec![5u8, 21, 16, scale as u8];
         b.extend_from_slice(&v.to_le_bytes());
@@ -38456,7 +38524,9 @@ fn ctx_default_blr(lit: &str) -> Option<Vec<u8>> {
 fn proc_default_of(src: &str) -> Option<(Vec<u8>, String)> {
     let word = src.get(..7).filter(|w| w.eq_ignore_ascii_case("DEFAULT"));
     let lit = word.map(|w| &src[w.len()..]).or_else(|| src.strip_prefix('=')).map(str::trim)?;
-    let value_blr = if lit.starts_with('\'') {
+    let value_blr = if let Some((text, _)) = lit.starts_with(['q', 'Q']).then(|| q_string_at(lit, 0)).flatten() {
+        fire_crab_ods::ddl::str_default_blr(&text)
+    } else if lit.starts_with('\'') {
         fire_crab_ods::ddl::str_default_blr(&parse_string_literal(lit)?)
     } else if lit.eq_ignore_ascii_case("NULL") {
         fire_crab_ods::ddl::null_default_blr()
@@ -39838,7 +39908,11 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
     // view is read, [reaches_stored_fn])
     let by_position = db.as_ref().and_then(|d| argnames::by_position(select, d).ok().flatten());
     let planned = by_position.as_deref().unwrap_or(select);
+    let spelled = rewrite_alt_literals(planned, None);
+    let planned = spelled.as_deref().unwrap_or(planned);
+    STORED_CAST_CS.with(|c| c.set(db.as_ref().map(db_default_cs)));
     let (plan, _) = plan_source_calling(planned, db, &mut params);
+    STORED_CAST_CS.with(|c| c.set(None));
     let _funcs = ViewFuncs::set(db);
     let plan = match plan {
         Some(plan) if !matches!(plan, Plan::Refused) => Some(plan),
@@ -39854,7 +39928,7 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
     }
     let out_cols = output_cols_of(&plan);
     if out_cols.is_empty() {
-        tr("no output columns");
+        tr(&format!("no output columns of {}", plan_kind(&plan)));
         return None;
     }
     // THE COLUMN NAMES ARE CHECKED WHEN THE VIEW IS WRITTEN, with a -607
@@ -39879,7 +39953,8 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
         }
         Some(_) => {}
         None => {
-            let head = split_union(select).and_then(|(b, _)| b.first().cloned()).unwrap_or_else(|| select.to_string());
+            let text = spelled.as_deref().unwrap_or(select);
+            let head = split_union(text).and_then(|(b, _)| b.first().cloned()).unwrap_or_else(|| text.to_string());
             if let Some((proj, ..)) = split_query(&head) {
                 // `FIRST n`, `SKIP n`, `DISTINCT` and `ALL` are not the
                 // first item (measured: `SELECT DISTINCT ID, S` names
@@ -39903,12 +39978,17 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
         fire_crab_dsql::set_catalog(Vec::new());
         return planned;
     }
+    // A WITH, recursive or not: as a statement is
+    if find_word(&sel_up, "WITH", 0) == Some(0) {
+        return plan_create_procedure_view(&name, &cols, select, &out_cols, db, dbr, &tr);
+    }
     // A DERIVED TABLE IN THE FROM ([plan_create_derived_view])
     if let Some((_, table_s, ..)) = split_query(select).filter(|_| !reads_a_procedure(dbr, &sel_up)) {
         let up_from = mask_literals(&table_s.to_ascii_uppercase());
         if up_from.contains('(') && find_word(&up_from, "SELECT", 0).is_some() && !sel_up.contains("GENERATE_SERIES") {
             tr("(a derived table in the FROM)");
-            return plan_create_derived_view(&name, &cols, select, table_s, &out_cols, db, dbr, &tr);
+            return plan_create_derived_view(&name, &cols, select, table_s, &out_cols, db, dbr, &tr)
+                .or_else(|| plan_create_procedure_view(&name, &cols, select, &out_cols, db, dbr, &tr));
         }
     }
     // A PROCEDURE in it, or in a subquery
@@ -40090,7 +40170,10 @@ fn plan_create_procedure_view(
         return None;
     };
     // (a subquery's streams are no context of the view: measured)
-    let contexts = view_contexts_from_blr(&blr)?;
+    let Some(contexts) = view_contexts_from_blr(&blr) else {
+        tr("the contexts in its BLR");
+        return None;
+    };
     let mut fields = Vec::with_capacity(out_cols.len());
     for (i, c) in out_cols.iter().enumerate() {
         let column = cols.as_ref().map_or_else(|| c.name.trim().to_string(), |l| l[i].clone());
@@ -40116,7 +40199,10 @@ fn plan_create_procedure_view(
                 let Some(col) = projcol_to_coldef(c, &column) else { tr(&format!("the type of column {column}")); return None };
                 fire_crab_ods::ddl::ViewFieldSpec { name: column, base: None, expr: Some(col), computed_blr: Some(b.clone()) }
             }
-            _ => return None,
+            _ => {
+                tr(&format!("column {column}: no field and no expression"));
+                return None;
+            }
         });
     }
     Some((Plan::CreateView { name: name.to_string(), blr, source: select.to_string(), fields, contexts, check: None }, Vec::new()))
@@ -41610,6 +41696,8 @@ fn parse_default_value(
     let (lit, rest) = if after.starts_with('\'') {
         let end = close_quote_end(after)?;
         (&after[..end], after[end..].trim_start())
+    } else if let Some((_, end)) = after.starts_with(['q', 'Q']).then(|| q_string_at(after, 0)).flatten() {
+        (&after[..end], after[end..].trim_start())
     } else {
         let end = after.find(char::is_whitespace).unwrap_or(after.len());
         (&after[..end], after[end..].trim_start())
@@ -41665,7 +41753,9 @@ fn parse_default_value(
             rest,
         ));
     }
-    let value_blr = if lit.starts_with('\'') {
+    let value_blr = if let Some((text, _)) = lit.starts_with(['q', 'Q']).then(|| q_string_at(lit, 0)).flatten() {
+        fire_crab_ods::ddl::str_default_blr(&text)
+    } else if lit.starts_with('\'') {
         fire_crab_ods::ddl::str_default_blr(&parse_string_literal(lit)?)
     } else if lit.eq_ignore_ascii_case("NULL") {
         fire_crab_ods::ddl::null_default_blr()
@@ -43357,6 +43447,9 @@ fn first_word_at(s: &str, from: usize) -> Option<usize> {
 /// Parse a single-quoted SQL string literal, turning `''` into `'`. None
 /// if the text is not a well-formed quoted literal.
 fn parse_string_literal(s: &str) -> Option<String> {
+    if s.starts_with(['q', 'Q']) {
+        return q_string_at(s, 0).filter(|(_, end)| *end == s.len()).map(|(text, _)| text);
+    }
     let b = s.as_bytes();
     if b.len() < 2 || b[0] != b'\'' || b[b.len() - 1] != b'\'' {
         return None;
@@ -55653,6 +55746,7 @@ fn execute_dml_collecting_inner(
                     DefaultVal::Int(v, s) => WireParam::Int(*v, *s),
                     DefaultVal::Int128(v, s) => WireParam::Int128(*v, *s),
                     DefaultVal::Double(f) => WireParam::Double(*f),
+                    DefaultVal::Decimal(t) => WireParam::Text(t.clone()),
                     DefaultVal::Bool(b) => WireParam::Bool(*b),
                     DefaultVal::Text(t) => WireParam::Text(t.clone()),
                     DefaultVal::Null => continue,
@@ -112139,6 +112233,21 @@ fn parse_uint(b: &[char], pos: &mut usize) -> Option<i64> {
 }
 
 fn parse_cast_target(b: &[char], pos: &mut usize) -> Option<CastTarget> {
+    let mut target = parse_cast_target_as_written(b, pos)?;
+    if let CastTarget::Text { cs: cs @ None, .. } = &mut target {
+        *cs = STORED_CAST_CS.with(|c| c.get());
+    }
+    Some(target)
+}
+
+thread_local! {
+    /// While a view is planned, the set of a `CAST(<v> AS VARCHAR(n))` that
+    /// names none: the database's default, not the attachment's (measured on
+    /// 2182: 80 bytes of UTF8 for n = 20, whoever creates the view).
+    static STORED_CAST_CS: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+fn parse_cast_target_as_written(b: &[char], pos: &mut usize) -> Option<CastTarget> {
     skip_ws(b, pos);
     let start = *pos;
     // a digit continues a name once it has started - `INT128` was read as
@@ -143432,6 +143541,7 @@ fn default_val_to_value(d: DefaultVal) -> Option<Value> {
         DefaultVal::Time(t) => Some(Value::Time(t)),
         DefaultVal::Timestamp(d, t) => Some(Value::Timestamp(d, t)),
         DefaultVal::Double(d) => Some(Value::Double(d)),
+        DefaultVal::Decimal(t) => decimal_value(&t),
         DefaultVal::Int128(n, sc) => Some(Value::Int128(n, sc)),
         _ => None,
     }

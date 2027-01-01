@@ -547,10 +547,10 @@ pub enum Stream {
         context: u8,
         anchor: Box<Rse>,
         anchor_map: Vec<(u16, Expr)>,
-        rec_boolean: Option<Bool>,
+        /// opened for each row of the recursion, that row in `context`; one
+        /// that reads nothing else has no stream
+        member: Box<Rse>,
         rec_map: Vec<(u16, Expr)>,
-        rec_first: Option<Expr>,
-        rec_skip: Option<Expr>,
     },
     /// blr_window: the inner rse and the windows over it - every
     /// source row survives (a window is an aggregate that KEEPS its
@@ -1520,6 +1520,8 @@ struct P<'a> {
     writes: bool,
     /// every rse parsed so far - how a writing loop tells that its
     /// source and its assignments hold no subquery
+    /// inside the member of a recursion, which may have no stream
+    recursing: bool,
     rses: usize,
     /// inside a blr_modify's statement: the context whose fields an
     /// assignment may target (the NEW record)
@@ -2218,6 +2220,21 @@ impl<'a> P<'a> {
                         let text = String::from_utf8(bytes).map_err(|_| "literal not utf8")?;
                         Value::Double(fire_crab_ods::decfloat::cvt_text_to_double(&text).flatten().ok_or_else(|| format!("a double literal {:?} unconverted", text))?)
                     }
+                    // ...and the other two literals kept as text: a
+                    // DECFLOAT(34) and an INT128
+                    25 | blr::DT_INT128 => {
+                        let n = self.u16()? as usize;
+                        let bytes = self.b.get(self.i..self.i + n).ok_or("literal ends early")?;
+                        let text = std::str::from_utf8(bytes).map_err(|_| "literal not utf8")?;
+                        self.i += n;
+                        if s.dtype == 25 {
+                            let d = fire_crab_ods::decfloat::parse(text).ok_or("a decimal literal out of range unconverted")?;
+                            Value::DecFloat34(fire_crab_ods::decfloat::dec_to_bits(&d))
+                        } else {
+                            let v = fire_crab_ods::decfloat::int128_literal(text).ok_or("an INT128 literal unconverted")?;
+                            Value::Int128(v, s.scale)
+                        }
+                    }
                     other => return Err(format!("literal dtype {} unconverted", other)),
                 });
                 Ok(match octets {
@@ -2368,6 +2385,8 @@ impl<'a> P<'a> {
         let stream = if listed {
             let streams = (0..streams).map(|_| self.join_source()).collect::<Result<_, _>>()?;
             Stream::Join { streams, kind: JoinKind::Inner, on: None }
+        } else if streams == 0 && self.recursing {
+            Stream::Join { streams: Vec::new(), kind: JoinKind::Inner, on: None }
         } else if streams == 0 {
             return Err("an rse of no stream unconverted".into());
         } else {
@@ -2527,27 +2546,10 @@ impl<'a> P<'a> {
                 if self.u8()? != blr::RSE {
                     return Err("recursive branch is not an rse".into());
                 }
-                let streams = self.u8()?;
-                if streams != 0 {
-                    return Err("recursive branch with streams unconverted".into());
-                }
-                let mut rec_boolean = None;
-                let mut rec_first = None;
-                let mut rec_skip = None;
-                loop {
-                    match self.u8()? {
-                        blr::BOOLEAN => rec_boolean = Some(self.boolean()?),
-                        blr::FIRST => rec_first = Some(self.expr()?),
-                        blr::SKIP => rec_skip = Some(self.expr()?),
-                        blr::END => break,
-                        other => {
-                            return Err(format!(
-                                "recursive-branch clause {} unconverted",
-                                other
-                            ))
-                        }
-                    }
-                }
+                let outside = std::mem::replace(&mut self.recursing, true);
+                let member = self.rse_body();
+                self.recursing = outside;
+                let member = Box::new(member?);
                 if self.u8()? != blr::MAP {
                     return Err("recursive branch without a map".into());
                 }
@@ -2563,10 +2565,8 @@ impl<'a> P<'a> {
                         context,
                         anchor,
                         anchor_map,
-                        rec_boolean,
+                        member,
                         rec_map,
-                        rec_first,
-                        rec_skip,
                     },
                     boolean: None,
                     sort: Vec::new(),
@@ -5732,7 +5732,7 @@ thread_local! {
 /// executor's surface is an Err, which the caller turns into "outside"
 /// so the source interpreter runs the body instead.
 pub fn parse_value_blr(blr_bytes: &[u8]) -> Result<Expr, String> {
-    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names: None, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Unnamed };
+    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, recursing: false, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names: None, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Unnamed };
     if !p.version5()? {
         return Err("computed blr is not blr_version5 - unconverted".into());
     }
@@ -5775,7 +5775,7 @@ pub fn parse_writing(blr_bytes: &[u8]) -> Result<Request, String> {
 }
 
 fn parse_as<'a>(blr_bytes: &'a [u8], allow_writes: bool, names: Option<(&'a fire_crab_ods::Image, usize)>, of: Body<'a>) -> Result<Request, String> {
-    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, uses_generators: false, allow_writes, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names: None, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Unnamed };
+    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, uses_generators: false, allow_writes, writes: false, rses: 0, recursing: false, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names: None, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Unnamed };
     (p.names, p.of) = (names, of);
     if !p.version5()? {
         return Err("not blr_version5 - unconverted".into());
@@ -5944,7 +5944,7 @@ pub fn parse_trigger_in(file: &fire_crab_ods::Image, page_size: usize, blr_bytes
 }
 
 fn parse_trigger_as<'a>(blr_bytes: &'a [u8], names: Option<(&'a fire_crab_ods::Image, usize)>, debug: &'a [u8]) -> Result<Trigger, String> {
-    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, uses_generators: false, allow_writes: true, writes: false, rses: 0, field_target: None, trigger: true, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Map(false, debug) };
+    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, uses_generators: false, allow_writes: true, writes: false, rses: 0, recursing: false, field_target: None, trigger: true, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Map(false, debug) };
     if !p.version5()? {
         return Err("not blr_version5 - unconverted".into());
     }
@@ -6745,12 +6745,10 @@ impl FieldWalker {
                     m.iter().for_each(|(_, x)| self.expr(x));
                 }
             }
-            Stream::Recurse { anchor, anchor_map, rec_boolean, rec_map, .. } => {
+            Stream::Recurse { anchor, anchor_map, member, rec_map, .. } => {
                 self.rse(anchor);
+                self.rse(member);
                 anchor_map.iter().chain(rec_map.iter()).for_each(|(_, x)| self.expr(x));
-                if let Some(b) = rec_boolean {
-                    self.boolean(b);
-                }
             }
             Stream::Window { source, windows } => {
                 self.rse(source);
@@ -12223,17 +12221,12 @@ impl<'a> Exec<'a> {
                 context,
                 anchor,
                 anchor_map,
-                rec_boolean,
+                member,
                 rec_map,
-                rec_first,
-                rec_skip,
             } => {
-                // the recursion's fixpoint: the anchor branch seeds
-                // the output, then the recursive branch runs over
-                // EACH produced row (bound at the recursion's own
-                // context - the branch has no stream of its own) and
-                // its results feed the next wave, breadth-first,
-                // until a wave yields nothing
+                // RecursiveStream: each row of the anchor, and after each row
+                // all that come of it - the member opened with that row in the
+                // recursion's own context - before the next
                 let width = anchor_map
                     .iter()
                     .chain(rec_map.iter())
@@ -12241,7 +12234,7 @@ impl<'a> Exec<'a> {
                     .max()
                     .unwrap_or(0);
                 let mut out: Vec<Vec<StreamFrame>> = Vec::new();
-                let mut wave: Vec<Vec<Value>> = Vec::new();
+                let mut wave: Vec<(usize, Vec<Value>)> = Vec::new();
                 let anchor_bindings = self.open_rse(anchor)?;
                 // the recursion's output descriptors come from the
                 // anchor map (the recursive map agrees by construction)
@@ -12275,64 +12268,40 @@ impl<'a> Exec<'a> {
                         }
                         Ok(row)
                     })?;
-                    wave.push(row);
+                    wave.push((1, row));
                 }
                 // the engine caps recursion depth (1024 - RecursiveStream
                 // in recsrc/); a runaway is an ERROR, never a hang
-                let mut depth = 0usize;
-                while !wave.is_empty() {
-                    for row in &wave {
-                        out.push(vec![StreamFrame {
-                            context: *context,
-                            relation: None,
-                            row: std::sync::Arc::new(row.clone()),
-                            recno: None,
-                            txn: None,
-                            slot_descs: rec_descs.clone().map(std::sync::Arc::new),
-                        }]);
-                    }
-                    depth += 1;
+                let rec_descs = rec_descs.map(std::sync::Arc::new);
+                wave.reverse();
+                while let Some((depth, row)) = wave.pop() {
                     if depth > 1024 {
                         return Err("too many recursion levels".into());
                     }
-                    let mut next = Vec::new();
-                    for row in wave {
-                        let frame = vec![StreamFrame {
-                            context: *context,
-                            relation: None,
-                            row: std::sync::Arc::new(row),
-                            recno: None,
-                            txn: None,
-                            slot_descs: rec_descs.clone().map(std::sync::Arc::new),
-                        }];
-                        let keep = match rec_boolean {
-                            None => Some(true),
-                            Some(b) => self.with_binding(&frame, |ex| ex.bool_eval(b))?,
-                        };
-                        if keep != Some(true) {
-                            continue;
+                    let frame = vec![StreamFrame {
+                        context: *context,
+                        relation: None,
+                        row: std::sync::Arc::new(row),
+                        recno: None,
+                        txn: None,
+                        slot_descs: rec_descs.clone(),
+                    }];
+                    let mut produced = self.with_binding(&frame, |ex| {
+                        let mut rows = Vec::new();
+                        for binding in ex.open_rse(member)? {
+                            rows.push(ex.with_binding(&binding, |ex| {
+                                let mut r = vec![Value::Null; width];
+                                for (slot, e) in rec_map {
+                                    r[*slot as usize] = ex.eval(e)?;
+                                }
+                                Ok((depth + 1, r))
+                            })?);
                         }
-                        let produced = self.with_binding(&frame, |ex| {
-                            let mut r = vec![Value::Null; width];
-                            for (slot, e) in rec_map {
-                                r[*slot as usize] = ex.eval(e)?;
-                            }
-                            Ok(r)
-                        })?;
-                        next.push(produced);
-                    }
-                    // the member's own SkipRowsStream, then
-                    // FirstRowsStream - per wave, like the engine's
-                    // per-iteration member rse (slice 47)
-                    if let Some(e) = rec_skip {
-                        let n = self.eval_count(e)?;
-                        next = next.into_iter().skip(n).collect();
-                    }
-                    if let Some(e) = rec_first {
-                        let n = self.eval_count(e)?;
-                        next.truncate(n);
-                    }
-                    wave = next;
+                        Ok(rows)
+                    })?;
+                    out.push(frame);
+                    produced.reverse();
+                    wave.append(&mut produced);
                 }
                 out
             }
@@ -20301,10 +20270,10 @@ pub fn shape(req: &Request) -> Shape {
                     self.rse(r);
                     m.iter().for_each(|(_, x)| self.expr(x))
                 },
-                Stream::Recurse { anchor, anchor_map, rec_boolean, rec_map, .. } => {
+                Stream::Recurse { anchor, anchor_map, member, rec_map, .. } => {
                     self.rse(anchor);
+                    self.rse(member);
                     anchor_map.iter().chain(rec_map.iter()).for_each(|(_, x)| self.expr(x));
-                    if let Some(b) = rec_boolean { self.boolean(b) }
                 }
                 Stream::Window { source, windows } => {
                     self.rse(source);
@@ -21647,7 +21616,7 @@ fn function_args(file: &fire_crab_ods::Image, page_size: usize, name: &str) -> R
 /// caller evaluates it in the current context (so a keyword default such as
 /// CURRENT_DATE would resolve too, though only literals are stored today).
 fn parse_default_expr(blr: &[u8]) -> Result<Expr, String> {
-    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names: None, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Unnamed };
+    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, recursing: false, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names: None, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Unnamed };
     if !p.version5()? {
         return Err("default value not blr_version5".into());
     }

@@ -181,14 +181,12 @@ fn stream<W: Walk>(w: &mut W, s: &mut Stream) {
             w.ctx(context);
             exprs(w, args);
         }
-        Stream::Recurse { context, anchor, anchor_map, rec_boolean, rec_map, rec_first, rec_skip } => {
+        Stream::Recurse { context, anchor, anchor_map, member, rec_map } => {
             w.ctx(context);
             rse(w, anchor);
             anchor_map.iter_mut().for_each(|(_, x)| expr(w, x));
-            rec_boolean.iter_mut().for_each(|b| boolean(w, b));
+            rse(w, member);
             rec_map.iter_mut().for_each(|(_, x)| expr(w, x));
-            rec_first.iter_mut().for_each(|x| expr(w, x));
-            rec_skip.iter_mut().for_each(|x| expr(w, x));
         }
         Stream::Window { source, windows } => {
             rse(w, source);
@@ -575,7 +573,7 @@ impl Walk for Columns {
 }
 
 pub(crate) fn reader(b: &[u8]) -> P<'_> {
-    P { cursors: Vec::new(), calls: Vec::new(), b, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names: None, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Unnamed }
+    P { cursors: Vec::new(), calls: Vec::new(), b, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, recursing: false, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names: None, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Unnamed }
 }
 
 impl<'a> Expander<'a> {

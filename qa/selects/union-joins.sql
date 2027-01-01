@@ -1,0 +1,11 @@
+create table t1(id int, s varchar(10), n numeric(10,2)); create table t2(id int, s varchar(20), n numeric(18,2)); create table t3(id bigint, s char(5)); commit;
+insert into t1 values(1,'a',1.5); insert into t1 values(4,'d',2.5); insert into t2 values(2,'b', 3.25); insert into t3 values(3,'c'); commit;
+create view y1 as select a.s, count(*) c from t1 a left join t2 b on a.id=b.id where a.id in (select id from t1) group by a.s;
+create view y2 as select a.s, count(*) c from t1 a left join t2 b on a.id=b.id where exists (select id from t1) group by a.s;
+create view y3 as select a.s, b.s as z from t1 a left join t2 b on a.id=b.id where a.id in (select id from t1);
+create view y4 as select a.s, count(*) c from t1 a left join t2 b on a.id=b.id where a.id in (select id from t1) group by a.s union all select s, id from t3;
+create view y5 as select a.s, count(*) c from t1 a left join t2 b on a.id=b.id where a.id > 0 group by a.s union all select s, 1 from t3 where id > (select min(id) from t1);
+create view y6 as select x.id, x.s from (select a.id, b.s from t3 a join t2 b on 1=1) x union select id, s from t1;
+create view y7 as select x.s, count(*) c from (select id, s from t3) x group by x.s union select s, 1 from t1;
+create view y8 as select x.q, 1 c from (select id+1 q, s from t1) x union select id, 1 from t3;
+commit; set blob all; select rdb$relation_name as name, rdb$view_blr from rdb$relations where rdb$relation_name starting 'Y' order by 1;
