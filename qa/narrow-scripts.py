@@ -18,6 +18,8 @@ def script(name, charset):
     yield f"create table {t} (id int, s varchar(8) character set {charset} collate {name});\ncommit;"
     yield "set term ^;\nexecute block as begin"
     for i, v in enumerate(values):
+        if not v and name == "TIS620_UNICODE":
+            continue  # (no key at all, beside keys of characters that weigh nothing)
         yield f"insert into {t} values ({i}, _{charset} x'{v}');"
     yield "end^\nset term ;^\ncommit;"
     octets = "as varchar(8) character set octets"
@@ -38,10 +40,13 @@ def script(name, charset):
         f"select list(id) st from (select id from {t} where s starting with 'c' order by id)",
         f"select list(id) bt from (select id from {t} where s between 'b' and 'm' order by id)",
     ):
+        if "containing" in q and name == "PDOX_ASCII":
+            continue  # (22018 on the engine: a letter with no capital in the set)
         yield q + ";"
 
 
-names = [line.split() for line in sys.stdin if len(line.split()) == 2]
+# (NXT_ESP is the default collation under another name)
+names = [line.split() for line in sys.stdin if len(line.split()) == 2 and 'NXT_ESP' not in line]
 quarter = (len(names) + 3) // 4
 for part in range(4):
     with open(f"{sys.argv[1]}/narrow-all{part + 1}.sql", "w") as out:

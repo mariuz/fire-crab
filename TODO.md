@@ -444,7 +444,9 @@ qa/upstream-refusals.py DIR` lists each test's first refusal by its shape.
       without one.
 - [ ] Left by the national collations (v0.5.101): MULTI-LEVEL=1 with CASE INSENSITIVE (stored, a column of it
       refuses: its sort key says more than its equality); SIMILAR TO under one that folds; a DISTINCT whose
-      WHERE reads another column (which spelling survives).
+      WHERE reads another column (which spelling survives); CONTAINING over a NEXT or DOS437 column of letters
+      without a capital in the set (22018 on the engine, answered here); under the ICU ones an empty string beside one of characters that
+      weigh nothing (U+0080): equal, and apart in a sort, a DISTINCT, a join and a unique index.
 - [ ] `INSERT INTO t SELECT ..` shapes refused (17): WITH / WITH RECURSIVE before the SELECT, a selectable
       procedure source and an unknown table's -204 answer since 2026-12-17 (`qa/serve-real-insertsrc.sh`);
       re-measure what is left. `SELECT 'point' msg, p.* FROM proc` (9) answers since 2026-12-17, and a

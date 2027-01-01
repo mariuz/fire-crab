@@ -82132,7 +82132,7 @@ fn explicit_coll_ttype_cs(cs: Option<u8>, name: &str) -> Option<u16> {
         if name.eq_ignore_ascii_case("UCS_BASIC") || id == 0 {
             return Some(cs as u16);
         }
-        if fire_crab_ods::coll::icu_strength_of_ttype(tt).is_some() || tt == fire_crab_ods::coll::TTYPE_NXT_ESP {
+        if fire_crab_ods::coll::icu_strength_of_ttype(tt).is_some() || fire_crab_ods::coll::is_default_twin(tt) {
             return Some(tt);
         }
         return None;
@@ -82183,6 +82183,8 @@ fn order_key_ttype(d: &Descriptor) -> u16 {
 /// The same rule over a bare ttype - what an EXPLICIT `COLLATE <name>`
 /// resolves to, where there is no descriptor to read it from.
 fn order_ttype_of(tt: u16) -> u16 {
+    // (the engine's list gives two the default's rule)
+    let tt = if fire_crab_ods::coll::is_default_twin(tt) { tt & 0xFF } else { tt };
     if fire_crab_ods::coll::icu_strength_of_ttype(tt).is_some() {
         fire_crab_ods::coll::sort_ttype(tt)
     } else if coll_is_octets(tt) {
@@ -82205,7 +82207,8 @@ fn order_ttype_of(tt: u16) -> u16 {
 /// is (its bytes ARE the first 256 code points).
 fn single_byte_order_cs(tt: u16) -> Option<u8> {
     let cs = (tt & 0xFF) as u8;
-    (tt >> 8 == 0 && cs != fire_crab_ods::intl::CS_ISO8859_1 && fire_crab_ods::intl::tabled(cs)).then_some(cs)
+    let own = tt >> 8 == 0 || fire_crab_ods::coll::is_default_twin(tt);
+    (own && cs != fire_crab_ods::intl::CS_ISO8859_1 && fire_crab_ods::intl::tabled(cs)).then_some(cs)
 }
 
 /// Compare two text values by a single-byte set's CODEPAGE bytes, trailing
@@ -98374,10 +98377,17 @@ const LIST_OF_BYTES: u8 = 0xFE;
 /// WIN1252 octets. Each segment is moved into the set, framing kept; a
 /// NONE / OCTETS list keeps its raw bytes, as before.
 fn list_in_set(v: Value, cs: u8) -> Result<Value, EvalErr> {
+    let Value::Blob(0, num) = v else { return Ok(v) };
     if cs == LIST_OF_BYTES {
+        BLOB_MINT.with(|c| {
+            if let Some(ctx) = c.borrow_mut().as_mut() {
+                if let Some((_, tb)) = ctx.minted.iter_mut().find(|(id, _)| u64::from(*id) == num) {
+                    tb.charset = Some(fire_crab_ods::intl::CS_NONE as _);
+                }
+            }
+        });
         return Ok(v);
     }
-    let Value::Blob(0, num) = v else { return Ok(v) };
     if cs == 0 || fire_crab_ods::intl::byte_carrier(cs) {
         return Ok(v);
     }
@@ -106338,6 +106348,7 @@ fn raw_first_text_charset(e: &RawExpr, columns: &[RelationColumn], descs: &[Desc
                 dtype::BLOB if d.sub_type == 1 => Some(d.scale as i32),
                 _ => None,
             }),
+            RawExpr::Cast(_, CastTarget::Text { cs: Some(cs), .. }) => Some(*cs as i32),
             RawExpr::Neg(a) | RawExpr::Cast(a, _) => w(a),
             RawExpr::Bin(a, _, b) | RawExpr::Concat(a, b) | RawExpr::NullIf(a, b) => w(a).or_else(|| w(b)),
             RawExpr::Iif(_, a, b) => w(a).or_else(|| w(b)),
@@ -106357,6 +106368,7 @@ fn list_arg_charset(e: &Expr, descs: &[Descriptor]) -> i32 {
                 _ => None,
             }),
             Expr::BlobText(f, _) => descs.get(*f).map(|d| d.scale as i32),
+            Expr::Cast(_, CastTarget::Text { cs: Some(cs), .. }, _) => Some(*cs as i32),
             Expr::Neg(a) | Expr::Cast(a, ..) => walk(a, descs),
             Expr::Bin(a, _, b) | Expr::Concat(a, b) | Expr::NullIf(a, b) => {
                 walk(a, descs).or_else(|| walk(b, descs))
@@ -107248,7 +107260,7 @@ fn blob_text_of(rel: u16, num: u64, cs: u8) -> Result<String, EvalErr> {
                 return Ok(t);
             }
         }
-        return Ok(if fire_crab_ods::intl::byte_carrier(cs) {
+        return Ok(if fire_crab_ods::intl::byte_carrier(known.unwrap_or(cs)) {
             fire_crab_ods::intl::carrier_decode(&bytes)
         } else {
             String::from_utf8_lossy(&bytes).into_owned()
@@ -119687,7 +119699,11 @@ fn resolve_expr_inner(
                             )],
                         ));
                     }
-                    match expr_value_charset(a, descs) {
+                    let of_blob = match a {
+                        Expr::BlobText(_, cs) if fire_crab_ods::intl::byte_carrier(*cs) => Some(*cs),
+                        _ => None,
+                    };
+                    match expr_value_charset(a, descs).or(of_blob) {
                         Some(cs) => SysFn::HashCs(*kind, cs),
                         None => *f,
                     }
@@ -119735,7 +119751,7 @@ fn resolve_expr_inner(
                         } else {
                             SysFn::LowerColl(tt)
                         }
-                    } else if coll == 0
+                    } else if (coll == 0 || fire_crab_ods::coll::is_default_twin(tt))
                         && (fire_crab_ods::intl::tabled(cs)
                             || fire_crab_ods::intl::byte_carrier(cs))
                     {
@@ -163769,7 +163785,7 @@ fn cmp_sides(lhs: Expr, rhs: Expr, descs: &[Descriptor]) -> Option<(Expr, Expr)>
                     // how a statement asks a COLLATED column for the
                     // byte answer (`CI COLLATE UCS_BASIC = 'APPLE'`
                     // takes only the exact spelling, measured).
-                    if fire_crab_ods::intl::collation_id(tt as i16) == 0 {
+                    if fire_crab_ods::coll::keyable_ttype(tt) {
                         return Some((unwrap(lhs), unwrap(rhs)));
                     }
                     // a collation with no key here cannot decide it

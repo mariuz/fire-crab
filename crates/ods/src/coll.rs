@@ -5,12 +5,12 @@
 
 /// Is this ttype's order the plain comparison of its values? So it is for a
 /// charset's DEFAULT collation (id 0), for UTF8's `UCS_BASIC`, and for
-/// `NXT_ESP`, whose entry in the engine's list is the default's. Any other
+/// the two whose entry in the engine's list is the default's. Any other
 /// answers through its rule ([icu_strength_of_ttype]), and one with no rule
 /// here is refused: by bytes its rows would come back in the wrong order, or
 /// be missing from a filter.
 pub fn keyable_ttype(ttype: u16) -> bool {
-    crate::intl::collation_id(ttype as i16) == 0 || ttype == TTYPE_UCS_BASIC || ttype == TTYPE_NXT_ESP
+    crate::intl::collation_id(ttype as i16) == 0 || ttype == TTYPE_UCS_BASIC || is_default_twin(ttype)
 }
 
 /// UTF8's `UCS_BASIC` (collation 1): code-point order with trailing blanks
@@ -18,8 +18,11 @@ pub fn keyable_ttype(ttype: u16) -> bool {
 /// here, where UTF8's default pads with blanks instead (measured on 2196)
 pub const TTYPE_UCS_BASIC: u16 = 0x0104;
 
-/// `NXT_ESP` over NEXT (collation 5).
-pub const TTYPE_NXT_ESP: u16 = 0x0513;
+/// `NXT_ESP` over NEXT and `PDOX_ASCII` over DOS437: in the engine's list
+/// each has the entry of its set's default.
+pub fn is_default_twin(ttype: u16) -> bool {
+    matches!(ttype, 0x0513 | 0x010a)
+}
 
 // ---------------------------------------------------------------------
 // THE ICU-BACKED COLLATIONS
@@ -121,7 +124,7 @@ pub fn narrow_id(charset: u8, name: &str) -> Option<u8> {
     let c = crate::catalog_remaining::SYS_COLLATIONS.iter().find(|c| c.name == name && c.cs_id == charset as i64)?;
     let id = c.coll_id as u8;
     let known = crate::narrow::built_in((id as u16) << 8 | charset as u16).is_some();
-    (known || (id as u16) << 8 | charset as u16 == TTYPE_NXT_ESP).then_some(id)
+    (known || is_default_twin((id as u16) << 8 | charset as u16)).then_some(id)
 }
 
 /// A narrow collation's name, by ttype.

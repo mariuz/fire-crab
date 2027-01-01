@@ -12,11 +12,11 @@ PORT="${1:-4795}"
 U="${ISC_USER:-SYSDBA}"; P="${ISC_PASSWORD:-masterkey}"
 ISQL="${FB_ISQL:-/opt/firebird/bin/isql}"
 GFIX="${FB_GFIX:-/opt/firebird/bin/gfix}"
-D="/tmp/fbhandson"
+D="/tmp/fbhandson"; rm -f "$D"/narrow-*
 here=$(cd "$(dirname "$0")" && pwd)
 "$FCWIRE" serve "127.0.0.1:$PORT" "$U" "$P" >/tmp/fc-serve-narrow.log 2>&1 &
 srv=$!
-trap 'kill $srv 2>/dev/null; rm -f "$D"/narrow-*' EXIT
+trap 'kill $srv 2>/dev/null; [ -n "${KEEP:-}" ] || rm -f "$D"/narrow-*' EXIT
 i=0; while [ $i -lt 20 ]; do
     kill -0 $srv 2>/dev/null || break
     ( exec 3<>"/dev/tcp/127.0.0.1/$PORT" ) 2>/dev/null && break
@@ -28,7 +28,7 @@ script() { # port, script, out
     { echo "create database '127.0.0.1/$1:$D/narrow-$3.fdb' user $U password '$P' default character set utf8;"
       cat "$2"; } > "$D/narrow-$3.isql"
     timeout 240 "$ISQL" -q -i "$D/narrow-$3.isql" 2>&1 | grep -av '^$' |
-        sed "s/  */ /g; s/ $//; s/ [0-9a-f]*:[0-9a-f]*$//; s/narrow-$3\.isql/F/" > "$D/narrow-$3.out"
+        sed "s/  */ /g; s/ $//; s/ [0-9a-f]*:[0-9a-f][0-9a-f]*//g; s/narrow-$3\.isql/F/" > "$D/narrow-$3.out"
 }
 { echo "create database '127.0.0.1/3050:$D/narrow-list.fdb' user $U password '$P';"
   echo "set heading off; select trim(c.rdb\$collation_name) || ' ' || trim(s.rdb\$character_set_name)
@@ -62,7 +62,7 @@ for s in all1 all2 all3 all4 made; do
     echo "$q" > "$D/narrow-r.isql"
     "$ISQL" -q "${A[@]}" -i "$D/narrow-r.isql" "127.0.0.1/$PORT:$D/narrow-$s-f.fdb" 2>&1 | grep -av '^$' > "$D/narrow-r1"
     "$ISQL" -q "${A[@]}" -i "$D/narrow-r.isql" "127.0.0.1/3050:$D/narrow-copy.fdb" 2>&1 | grep -av '^$' > "$D/narrow-r2"
-    for r in "$D/narrow-r1" "$D/narrow-r2"; do sed -i "s/ [0-9a-f]*:[0-9a-f]*$//" "$r"; done
+    for r in "$D/narrow-r1" "$D/narrow-r2"; do sed -i "s/ *[0-9a-f]*:[0-9a-f]* *$//" "$r"; done
     if [ "$(wc -l < "$D/narrow-r1")" -ge 6 ] && cmp -s "$D/narrow-r1" "$D/narrow-r2"; then ran=$((ran + 1))
     else echo "DIFF the engine reads $s"; diff -a "$D/narrow-r1" "$D/narrow-r2" | head -10 | cut -c1-200; fail=1; fi
 done

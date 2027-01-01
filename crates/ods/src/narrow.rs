@@ -483,7 +483,7 @@ mod tests {
     #[test]
     fn every_table_is_read() {
         assert_eq!(tables().len(), TABLES.lines().count());
-        // as many as the engine's list has, but for NXT_ESP, which is the
+        // as many as the engine's list has, but for the two that are their
         // set's own order there
         let named = crate::catalog_remaining::SYS_COLLATIONS.iter().filter(|c| tables().contains_key(c.name)).count();
         assert_eq!(named, tables().len());
