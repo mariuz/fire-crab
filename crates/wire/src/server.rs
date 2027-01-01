@@ -39630,7 +39630,9 @@ fn plan_create_collation(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     if !toks[3].eq_ignore_ascii_case("FOR") {
         return None;
     }
-    let charset_id = charset_name_id(&toks[4].trim_end_matches(';').to_ascii_uppercase())? as i64;
+    // (a set is the engine's own, which its schema may say)
+    let set = toks[4].trim_end_matches(';').to_ascii_uppercase();
+    let charset_id = charset_name_id(set.strip_prefix("SYSTEM.").unwrap_or(&set))? as i64;
     let mut i = 5;
     // (no FROM: installed under the new name)
     let mut base = String::new();

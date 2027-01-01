@@ -442,6 +442,9 @@ qa/upstream-refusals.py DIR` lists each test's first refusal by its shape.
       ''), 0 FROM (SELECT S FROM U)`: a bare 42000 here (2026-12-27).
 - [ ] SPEED: a comparison over an ICU collation builds a key per row (1.7x the engine, 2026-12-27): compare
       without one.
+- [ ] Collations, refused: a domain column with its own COLLATE (`F DM DEFAULT 'w' COLLATE PXW_HUN`), a computed
+      column of `F COLLATE X`, `_ISO8859_1 'a' COLLATE X LIKE ..` in a view; and as the first base over
+      another set's `<CS>_UNICODE` by `FROM SYSTEM.<name>` the engine's -204 is a plain refusal here.
 - [ ] Left by the national collations (v0.5.101): MULTI-LEVEL=1 with CASE INSENSITIVE (stored, a column of it
       refuses: its sort key says more than its equality); SIMILAR TO under one that folds; a DISTINCT whose
       WHERE reads another column (which spelling survives); CONTAINING over a NEXT or DOS437 column of letters

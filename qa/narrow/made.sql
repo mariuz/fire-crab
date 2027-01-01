@@ -12,7 +12,7 @@ create collation c_w for win1252 from win1252 case insensitive;
 create collation c_db for dos437 from db_deu437 case insensitive;
 create collation c_db2 for dos437 from db_deu437 no pad;
 create collation c_x for win1252 from pxw_intl case insensitive accent insensitive;
-create collation c_e for win1252 from external ('PXW_INTL') case insensitive;
+create collation c_e for system.win1252 from external ('PXW_INTL') case insensitive;
 create collation c_ee for win1252 from external ('NOSUCH');
 commit;
 set list on;
