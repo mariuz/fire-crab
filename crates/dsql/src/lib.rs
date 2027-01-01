@@ -10495,10 +10495,6 @@ fn compile_union(p: &mut P) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Rewrite a HAVING/ORDER-BY value against the aggregate's map: a
-/// group-key column becomes blr_fid(1, its slot); fids (from
-/// aggregate calls) pass through; literals and expressions over them
-/// recurse. A column that is not a group key refuses.
 /// Does a FROM call two sources by one name (the engine's -204 "alias
 /// conflicts")? A table without an alias conflicts with none. A recursion
 /// goes by its own name too, for those before it (measured).
@@ -10611,9 +10607,10 @@ fn collect_group_fields(k: &Val, out: &mut Vec<Val>) {
 
 /// Is a select item made of the group's keys: one itself, or an expression
 /// whose every part is one or reads no column (`COALESCE(X, 0) + 1` under
-/// `GROUP BY COALESCE(X, 0)`)?
-fn covered_by_keys(v: &Val, keys: &[Val]) -> bool {
-    if keys.contains(v) {
+/// `GROUP BY COALESCE(X, 0)`)? An aggregate in it is a fid of context `agg`.
+fn covered_by_keys(v: &Val, keys: &[Val], agg: Option<u8>) -> bool {
+    let aggregate = |v: &Val| matches!(v, Val::Fid(c, _) if Some(*c) == agg);
+    if keys.contains(v) || aggregate(v) {
         return true;
     }
     if matches!(v, Val::Field(..) | Val::Fid(..)) {
@@ -10621,7 +10618,7 @@ fn covered_by_keys(v: &Val, keys: &[Val]) -> bool {
     }
     let mut parts = true;
     let walked = map_children(v, &mut |c| {
-        parts &= covered_by_keys(c, keys);
+        parts &= covered_by_keys(c, keys, agg);
         Some(c.clone())
     });
     if walked.is_some() {
@@ -10629,7 +10626,7 @@ fn covered_by_keys(v: &Val, keys: &[Val]) -> bool {
     }
     let mut f = Vec::new();
     collect_group_fields(v, &mut f);
-    f.iter().all(|x| keys.contains(x))
+    f.iter().all(|x| keys.contains(x) || aggregate(x))
 }
 
 /// Does a value read an aggregate map slot of context `ctx`?
@@ -12206,6 +12203,10 @@ fn move_slots(v: &Val, ctx: u8, place: &dyn Fn(u16) -> u16) -> Option<Val> {
     }
 }
 
+/// Rewrite a HAVING/ORDER-BY value against the aggregate's map: a
+/// group-key column becomes blr_fid(1, its slot); fids (from
+/// aggregate calls) pass through; literals and expressions over them
+/// recurse. A column that is not a group key refuses.
 fn map_val_to_fid(map: &[MapEntry], v: &Val, fid_ctx: u8) -> Option<Val> {
     match v {
         Val::Fid(c, _) if *c >= fid_ctx => Some(v.clone()),
@@ -16707,7 +16708,7 @@ impl<'a> P<'a> {
                     match it {
                         Item::Agg(..) => {}
                         Item::Col(v) | Item::Expr(v) => {
-                            if !covered_by_keys(v, &group_keys) {
+                            if !covered_by_keys(v, &group_keys, (agg_expr_ahead || subs_in_list).then_some(agg_ctx_ahead)) {
                                 return None;
                             }
                         }
