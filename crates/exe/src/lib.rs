@@ -1000,6 +1000,8 @@ pub struct SubRoutine {
     pub request: Request,
     /// each input's default
     pub defaults: Vec<Option<Expr>>,
+    /// ...and name
+    pub inputs: Vec<String>,
     /// the outputs of a nested one, by name
     pub columns: Vec<String>,
     /// of a stored function: its statements' (line, column, BLR offset)
@@ -1498,6 +1500,8 @@ impl Request {
 pub struct Call {
     pub name: String,
     pub given: usize,
+    /// some of them by name
+    pub named: bool,
     pub taken: usize,
 }
 
@@ -1882,7 +1886,7 @@ impl<'a> P<'a> {
     /// blr_procedure and its like, the verb taken.
     fn procedure(&mut self, verb: u8) -> Result<Stream, String> {
         if verb == blr::SELECT_PROCEDURE {
-            return self.nested_procedure();
+            return self.selected_procedure();
         }
         let mut name = self.counted_name()?.trim_end().to_string();
         if verb == blr::SUBPROC {
@@ -2244,21 +2248,23 @@ impl<'a> P<'a> {
                 Ok(Expr::SubFunction(name, args))
             }
             224 => {
-                let name = self.sub_routine_id()?;
-                let mut args = Vec::new();
+                let (nested, package, name) = self.routine_id()?;
+                let (mut names, mut args) = (Vec::new(), Vec::new());
                 loop {
                     match self.u8()? {
                         blr::END => break,
-                        3 => {
-                            for _ in 0..self.u16()? {
-                                args.push(self.expr()?);
-                            }
-                        }
+                        2 => names = self.argument_names()?,
+                        3 => args = self.arguments(&mut names)?,
                         other => return Err(format!("blr_invoke_function clause {} unconverted", other)),
                     }
                 }
-                Ok(Expr::SubFunction(name, args))
+                Ok(match nested {
+                    true => Expr::SubFunction(name, args),
+                    false => Expr::Function(package, name, args),
+                })
             }
+            // blr_default_arg
+            227 => Ok(Expr::SysFn(DEFAULT_ARG.into(), Vec::new())),
             blr::FUNCTION2 => {
                 // blr_function2: counted package + counted name, an argument
                 // COUNT BYTE, then that many argument expressions
@@ -2880,30 +2886,54 @@ impl<'a> P<'a> {
     /// `blr_invoke_function_id` / `blr_invsel_procedure_id` (both 1) of a
     /// nested routine: blr_..._id_sub, its name. A call of anything else
     /// through these verbs is not read.
-    fn sub_routine_id(&mut self) -> Result<String, String> {
-        if self.u8()? != 1 || self.u8()? != 4 || self.u8()? != 3 {
-            return Err("a call that names no nested routine - unconverted".into());
+    fn routine_id(&mut self) -> Result<(bool, String, String), String> {
+        if self.u8()? != 1 {
+            return Err("a call that names no routine first - unconverted".into());
         }
-        let name = self.counted_name()?;
-        if self.u8()? != blr::END {
-            return Err("a call that names more than a nested routine - unconverted".into());
+        let (mut nested, mut package, mut name) = (false, String::new(), String::new());
+        loop {
+            match self.u8()? {
+                blr::END => return Ok((nested, package, name)),
+                2 => package = self.counted_name()?.trim_end().to_string(),
+                3 => name = self.counted_name()?.trim_end().to_string(),
+                4 => nested = true,
+                other => return Err(format!("a call naming its routine by {other} - unconverted")),
+            }
         }
-        Ok(name)
     }
 
-    /// blr_select_procedure of a procedure declared in the body: a stream
-    /// under its name after a dot, which no stored one has.
-    fn nested_procedure(&mut self) -> Result<Stream, String> {
-        let name = format!(".{}", self.sub_routine_id()?);
-        let (mut args, mut context) = (Vec::new(), None);
+    /// The arguments of such a call, the names of the last of them read before.
+    fn arguments(&mut self, names: &mut Vec<String>) -> Result<Vec<Expr>, String> {
+        let mut args = Vec::new();
+        for _ in 0..self.u16()? {
+            args.push(self.expr()?);
+        }
+        let first = args.len().checked_sub(names.len()).ok_or("more names than arguments")?;
+        for (arg, name) in args[first..].iter_mut().zip(names.drain(..)) {
+            let value = std::mem::replace(arg, Expr::Null);
+            *arg = Expr::SysFn(format!("{DEFAULT_ARG}{name}"), vec![value]);
+        }
+        Ok(args)
+    }
+
+    fn argument_names(&mut self) -> Result<Vec<String>, String> {
+        (0..self.u16()?).map(|_| Ok(self.counted_name()?.trim_end().to_string())).collect()
+    }
+
+    /// blr_select_procedure: one declared in the body is a stream under its
+    /// name after a dot, which no stored one has.
+    fn selected_procedure(&mut self) -> Result<Stream, String> {
+        let name = match self.routine_id()? {
+            (true, _, name) => format!(".{name}"),
+            (false, package, name) if package.is_empty() => name,
+            (false, package, name) => format!("{package}.{name}"),
+        };
+        let (mut names, mut args, mut context) = (Vec::new(), Vec::new(), None);
         loop {
             match self.u8()? {
                 blr::END => break,
-                3 => {
-                    for _ in 0..self.u16()? {
-                        args.push(self.expr()?);
-                    }
-                }
+                2 => names = self.argument_names()?,
+                3 => args = self.arguments(&mut names)?,
                 8 => context = u8::try_from(self.u16()?).ok(),
                 9 => {
                     self.counted_name()?;
@@ -2926,13 +2956,16 @@ impl<'a> P<'a> {
         if self.u8()? > 1 {
             return Err("a nested aggregate function - unconverted".into());
         }
-        let (mut defaults, mut columns) = (Vec::new(), Vec::new());
+        let (mut defaults, mut names, mut columns) = (Vec::new(), Vec::new(), Vec::new());
         for inputs in [true, false] {
             for _ in 0..self.u16()? {
                 let name = self.counted_name()?;
                 let default = if self.u8()? != 0 { Some(self.expr()?) } else { None };
                 match inputs {
-                    true => defaults.push(default),
+                    true => {
+                        defaults.push(default);
+                        names.push(name);
+                    }
                     false => columns.push(name),
                 }
             }
@@ -2953,7 +2986,7 @@ impl<'a> P<'a> {
         self.writes |= request.writes;
         self.calls.extend(request.calls.iter().cloned());
         self.streamed |= request.streamed;
-        Ok(SubRoutine { name, function, request, defaults, columns, places: Vec::new() })
+        Ok(SubRoutine { name, function, request, defaults, inputs: names, columns, places: Vec::new() })
     }
 
     /// The statements that hold others are read by functions of their own:
@@ -3161,7 +3194,7 @@ impl<'a> P<'a> {
                 for _ in 0..self.u16()? {
                     outs.push(self.target()?);
                 }
-                let call = Call { name, given: args.len(), taken: outs.len() };
+                let call = Call { name, given: args.len(), named: false, taken: outs.len() };
                 let name = format!("{IN_STORED}{}", call.name);
                 if !self.calls.contains(&call) {
                     self.calls.push(call);
@@ -3181,17 +3214,17 @@ impl<'a> P<'a> {
                 Ok(Stmt::CallSub(name, args, outs))
             }
             225 => {
-                let name = self.sub_routine_id()?;
-                let (mut args, mut outs) = (Vec::new(), Vec::new());
+                let (nested, package, name) = self.routine_id()?;
+                if !nested && self.trigger {
+                    return Err("a trigger that calls a procedure - unconverted".into());
+                }
+                let (mut names, mut args, mut outs) = (Vec::new(), Vec::new(), Vec::new());
                 loop {
                     match self.u8()? {
                         blr::END => break,
                         // blr_invsel_procedure_in_args / _out_args
-                        3 => {
-                            for _ in 0..self.u16()? {
-                                args.push(self.expr()?);
-                            }
-                        }
+                        2 => names = self.argument_names()?,
+                        3 => args = self.arguments(&mut names)?,
                         5 => {
                             for _ in 0..self.u16()? {
                                 outs.push(self.target()?);
@@ -3199,6 +3232,15 @@ impl<'a> P<'a> {
                         }
                         other => return Err(format!("blr_invoke_procedure clause {} unconverted", other)),
                     }
+                }
+                if nested {
+                    return Ok(Stmt::CallSub(name, args, outs));
+                }
+                let name = if package.is_empty() { name } else { format!("{package}.{name}") };
+                let call = Call { name, given: args.len(), named: true, taken: outs.len() };
+                let name = format!("{IN_STORED}{}", call.name);
+                if !self.calls.contains(&call) {
+                    self.calls.push(call);
                 }
                 Ok(Stmt::CallSub(name, args, outs))
             }
@@ -10047,11 +10089,11 @@ impl<'a> Exec<'a> {
         let request = &sub.request;
         let slots = request.messages.iter().find(|(n, _)| *n == 0).map(|(_, s)| &s[..]).unwrap_or(&[]);
         // (an argument left out is its parameter's default)
-        let rest = sub.defaults.get(args.len()..).unwrap_or(&[]);
-        let args: Vec<&Expr> = args.iter().chain(rest.iter().flatten()).collect();
-        if slots.len() / 2 != args.len() {
-            return Err("a nested routine called with another number of arguments".into());
-        }
+        let mut given = placed(args, &sub.inputs, &sub.defaults).unwrap_or_default();
+        given.resize(given.len().max(slots.len() / 2), None);
+        let defaults = sub.defaults.iter().map(|d| d.as_ref()).chain(std::iter::repeat(None));
+        let args: Option<Vec<&Expr>> = given.into_iter().zip(defaults).map(|(g, d)| g.or(d)).collect();
+        let args = args.filter(|a| slots.len() / 2 == a.len()).ok_or("a nested routine called with another number of arguments")?;
         let mut input = Vec::with_capacity(slots.len());
         for (arg, slot) in args.iter().zip(slots.iter().step_by(2)) {
             let v = self.eval(arg)?;
@@ -10284,10 +10326,10 @@ impl<'a> Exec<'a> {
     /// raises).
     fn input_of(&mut self, routine: &SubRoutine, qname: &str, args: &[Expr]) -> Result<Vec<Value>, String> {
         let slots = routine.request.messages.iter().find(|(n, _)| *n == 0).map(|(_, s)| &s[..]).unwrap_or(&[]);
-        let rest = routine.defaults.get(args.len()..).unwrap_or(&[]);
+        let given = placed(args, &routine.inputs, &routine.defaults).ok_or_else(|| format!("{qname} called with arguments it has not got"))?;
         let mut input = Vec::with_capacity(slots.len());
         for (i, slot) in slots.iter().step_by(2).enumerate() {
-            let arg = args.get(i).or_else(|| rest.get(i - args.len()).and_then(|d| d.as_ref()));
+            let arg = given.get(i).copied().flatten().or_else(|| routine.defaults.get(i).and_then(|d| d.as_ref()));
             let arg = arg.ok_or_else(|| format!("{} called with too few arguments", qname))?;
             let v = coerce_arg(self.eval(arg)?, slot)?;
             let null = matches!(v, Value::Null);
@@ -21378,11 +21420,12 @@ fn called_procedure(file: &fire_crab_ods::Image, page_size: usize, name: &str) -
     }
     let descs = std::sync::Arc::new(out.chunks_exact(2).map(|s| msgslot_desc(&s[0])).collect());
     let mut defaults = Vec::new();
+    let inputs = params.iter().filter(|p| !p.output).map(|p| p.name.clone()).collect();
     for p in params.iter().filter(|p| !p.output) {
         defaults.push(p.default.as_ref().map(|blr| parse_default_expr(blr)).transpose()?);
     }
     let places = stored_debug_blob(file, page_size, false, name).and_then(|b| debug_names(&b)).unwrap_or_default().places;
-    let routine = SubRoutine { name: format!("{IN_STORED}{name}"), function: false, request, defaults, columns: Vec::new(), places };
+    let routine = SubRoutine { name: format!("{IN_STORED}{name}"), function: false, request, defaults, inputs, columns: Vec::new(), places };
     let text = format!("{:?}", routine.request.body);
     Ok(std::rc::Rc::new(Called { routine, deterministic: false, text, reads: texts, columns, descs }))
 }
@@ -21462,14 +21505,50 @@ fn settled(file: &fire_crab_ods::Image, page_size: usize, mut request: Request) 
 fn called_function(file: &fire_crab_ods::Image, page_size: usize, name: &str) -> Result<std::rc::Rc<Called>, String> {
     let (blr, deterministic) = function_row(file, page_size, name)?;
     let request = settled(file, page_size, parse_in(file, page_size, &blr, false, Body::Stored(true, name))?)?;
-    let mut defaults = Vec::new();
-    for d in function_arg_defaults(file, page_size, name)? {
+    let (mut defaults, mut inputs) = (Vec::new(), Vec::new());
+    for (arg, d) in function_args(file, page_size, name)? {
+        inputs.push(arg);
         defaults.push(d.map(|blr| parse_default_expr(&blr)).transpose()?);
     }
     let places = stored_debug_blob(file, page_size, true, name).and_then(|b| debug_names(&b)).unwrap_or_default().places;
-    let routine = SubRoutine { name: format!("{IN_STORED}{name}"), function: true, request, defaults, columns: Vec::new(), places };
+    let routine = SubRoutine { name: format!("{IN_STORED}{name}"), function: true, request, defaults, inputs, columns: Vec::new(), places };
     let (text, reads) = (format!("{:?}", routine.request.body), views::relations_read(&routine.request.body));
     Ok(std::rc::Rc::new(Called { routine, deterministic, text, reads, columns: Vec::new(), descs: Default::default() }))
+}
+
+/// How an argument that is not a plain value stands among the others, as a
+/// function no name can spell: `DEFAULT` is this one without arguments, and
+/// `B => <value>` is this and the name, of the value.
+const DEFAULT_ARG: &str = "=>";
+
+/// What a parameter without a default is given by `DEFAULT` (measured).
+const NO_DEFAULT: &Expr = &Expr::Null;
+
+/// The arguments where the parameters are, `None` for one left out; its
+/// default where `DEFAULT` asks for it. (None at all: one that names no
+/// parameter, or names one twice.)
+fn placed<'e>(args: &'e [Expr], names: &[String], defaults: &'e [Option<Expr>]) -> Option<Vec<Option<&'e Expr>>> {
+    let default = |at: usize| defaults.get(at).and_then(|d| d.as_ref()).unwrap_or(NO_DEFAULT);
+    let mut out: Vec<Option<&Expr>> = Vec::with_capacity(names.len().max(args.len()));
+    for a in args {
+        match a {
+            Expr::SysFn(f, v) if f.starts_with(DEFAULT_ARG) => match v.first() {
+                None => out.push(Some(default(out.len()))),
+                Some(value) => {
+                    let at = names.iter().position(|n| *n == f[DEFAULT_ARG.len()..])?;
+                    if out.len() <= at {
+                        out.resize(at + 1, None);
+                    }
+                    if out[at].is_some() {
+                        return None;
+                    }
+                    out[at] = Some(if matches!(value, Expr::SysFn(d, _) if d == DEFAULT_ARG) { default(at) } else { value });
+                }
+            },
+            _ => out.push(Some(a)),
+        }
+    }
+    Some(out)
 }
 
 /// Whether an argument's value is the same throughout a request.
@@ -21478,6 +21557,7 @@ fn is_constant(e: &Expr) -> bool {
         Expr::Literal(_) | Expr::Null | Expr::Parameter(..) => true,
         Expr::Cast(_, a) | Expr::Negate(a) => is_constant(a),
         Expr::Arith(_, a, b) => is_constant(a) && is_constant(b),
+        Expr::SysFn(f, v) if f.starts_with(DEFAULT_ARG) => v.iter().all(is_constant),
         _ => false,
     }
 }
@@ -21491,11 +21571,12 @@ fn is_constant(e: &Expr) -> bool {
 /// executor fills the tail from this list. Name resolution mirrors
 /// `function_blr` (a bare / PUBLIC name is the plain function; a dotted
 /// name is the packaged member).
-pub fn function_arg_defaults(
-    file: &fire_crab_ods::Image,
-    page_size: usize,
-    name: &str,
-) -> Result<Vec<Option<Vec<u8>>>, String> {
+pub fn function_arg_defaults(file: &fire_crab_ods::Image, page_size: usize, name: &str) -> Result<Vec<Option<Vec<u8>>>, String> {
+    Ok(function_args(file, page_size, name)?.into_iter().map(|a| a.1).collect())
+}
+
+/// ...each after the argument's name.
+fn function_args(file: &fire_crab_ods::Image, page_size: usize, name: &str) -> Result<Vec<(String, Option<Vec<u8>>)>, String> {
     let parts: Vec<&str> = name.split('.').collect();
     let (want_pkg, mname): (Option<&str>, &str) = match parts.as_slice() {
         [n] => (None, *n),
@@ -21514,9 +21595,10 @@ pub fn function_arg_defaults(
     let name_f = fid("RDB$FUNCTION_NAME").ok_or("no RDB$FUNCTION_NAME column")?;
     let pos_f = fid("RDB$ARGUMENT_POSITION").ok_or("no RDB$ARGUMENT_POSITION column")?;
     let dv_f = fid("RDB$DEFAULT_VALUE").ok_or("no RDB$DEFAULT_VALUE column")?;
+    let arg_f = fid("RDB$ARGUMENT_NAME").ok_or("no RDB$ARGUMENT_NAME column")?;
     let pkg_f = fid("RDB$PACKAGE_NAME");
     // collect (position, default-blr) for every INPUT row of this function
-    let mut rows: Vec<(i64, Option<Vec<u8>>)> = Vec::new();
+    let mut rows: Vec<(i64, String, Option<Vec<u8>>)> = Vec::new();
     let tips = fire_crab_ods::tra::TipChain::read(file, page_size);
     for dp_no in relation_data_pages(file, page_size, rel) {
         let Some(dp) = fire_crab_ods::page_at(file, page_size, dp_no).and_then(DataPage::decode)
@@ -21549,11 +21631,15 @@ pub fn function_arg_defaults(
                 Some(Value::Blob(brel, brec)) => read_blob_content(file, page_size, *brel, *brec),
                 _ => None,
             };
-            rows.push((pos, dflt));
+            let arg = match values.get(arg_f) {
+                Some(Value::Text(t)) => t.trim_end().to_string(),
+                _ => String::new(),
+            };
+            rows.push((pos, arg, dflt));
         }
     }
-    rows.sort_by_key(|(p, _)| *p);
-    Ok(rows.into_iter().map(|(_, d)| d).collect())
+    rows.sort_by_key(|r| r.0);
+    Ok(rows.into_iter().map(|(_, n, d)| (n, d)).collect())
 }
 
 /// Decode a stored `RDB$DEFAULT_VALUE` BLR (`blr_version5 <value> blr_eoc`)

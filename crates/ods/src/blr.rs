@@ -476,6 +476,8 @@ pub enum DepEvent {
     /// a routine of a package, called or selected from
     /// (selected from: with the context it is bound to)
     Member { function: bool, package: String, name: String, ctx: Option<u8> },
+    /// a named argument of a called function, or of a package's routine
+    MemberArg { function: bool, package: Option<String>, name: String, arg: String },
     /// a domain named in a descriptor (`blr_domain_name*`)
     Domain { name: String },
     /// a relation column named in a descriptor (`blr_column_name*`)
@@ -1141,10 +1143,12 @@ fn walk_verb(r: &mut Reader, out: &mut BlrDecode, level: usize) -> Result<(), Bl
             }
             Op::InvokeFunction | Op::CustomAggFunction => {
                 let custom = matches!(op, Op::CustomAggFunction);
+                let mut of: Option<(Option<String>, String)> = None;
                 walk_tags(r, out, level, |tag, r, out, level| {
                     match tag {
                         1 => {
                             let (fname, sub, pkg) = walk_routine_id(r)?;
+                            of = (!sub && !fname.is_empty()).then(|| (pkg.clone(), fname.clone()));
                             match pkg {
                                 _ if sub || fname.is_empty() => {}
                                 None => out.deps.push(DepEvent::Function { name: fname }),
@@ -1154,7 +1158,10 @@ fn walk_verb(r: &mut Reader, out: &mut BlrDecode, level: usize) -> Result<(), Bl
                         2 => {
                             let k = r.word().ok_or_else(|| trunc(r))? as usize;
                             for _ in 0..k {
-                                read_name(r).ok_or_else(|| trunc(r))?;
+                                let arg = read_name(r).ok_or_else(|| trunc(r))?;
+                                if let Some((package, name)) = of.clone() {
+                                    out.deps.push(DepEvent::MemberArg { function: true, package, name, arg });
+                                }
                             }
                         }
                         3 => {
@@ -1206,7 +1213,11 @@ fn walk_verb(r: &mut Reader, out: &mut BlrDecode, level: usize) -> Result<(), Bl
                     Ok(())
                 })?;
                 if let (Some(package), false) = (&pkg, sub || pname.is_empty()) {
-                    out.deps.push(DepEvent::Member { function: false, package: package.clone(), name: pname.clone(), ctx: None });
+                    let ctx = ctx.filter(|_| verb == 226).map(|c| c as u8);
+                    out.deps.push(DepEvent::Member { function: false, package: package.clone(), name: pname.clone(), ctx });
+                    for arg in arg_names.drain(..) {
+                        out.deps.push(DepEvent::MemberArg { function: false, package: Some(package.clone()), name: pname.clone(), arg });
+                    }
                 }
                 if !sub && pkg.is_none() && !pname.is_empty() {
                     match (verb, ctx) {

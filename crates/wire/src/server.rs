@@ -23,6 +23,8 @@ use fire_crab_ods::data::DataPage;
 use fire_crab_ods::dpm::DataPages;
 use fire_crab_ods::ddl::{Grantee, RefAction};
 
+#[path = "argnames.rs"]
+mod argnames;
 #[path = "privs.rs"]
 mod privs;
 #[path = "rowdump.rs"]
@@ -39693,43 +39695,27 @@ fn plan_create_union_view(
             eprintln!("[srv] create view {}: refused at {}", name, what);
         }
     };
-    let mut contexts: Vec<fire_crab_ods::ddl::RestoredViewContext> = Vec::new();
-    let procedures = reads_a_procedure(dbr, &mask_literals(&select.to_ascii_uppercase()));
-    for (i, branch) in branches.iter().enumerate().filter(|_| !procedures) {
-        let masked = mask_literals(&branch.to_ascii_uppercase());
-        if find_word(&masked, "SELECT", 0).is_none_or(|at| find_word(&masked, "SELECT", at + 1).is_some()) {
-            refused("a subquery in a branch of the union");
-            return None;
+    let mut compiled = strip_public_qualifiers(select);
+    // each branch's stars, as its columns
+    for branch in branches {
+        let branch = strip_public_qualifiers(branch);
+        if let Some(written) = view_stars_written_out(&branch, dbr) {
+            compiled = compiled.replacen(&branch, &written, 1);
         }
-        let (_, table_s, ..) = split_query(branch)?;
-        let (from, joins) = parse_from(table_s)?;
-        if !joins.is_empty() || dbr.columns(&from.table).is_empty() {
-            refused("a branch of the union that is not over one table");
-            return None;
-        }
-        let schema = if ["RDB$", "MON$", "SEC$"].iter().any(|p| from.table.starts_with(p)) { "SYSTEM" } else { "PUBLIC" };
-        if from.schema.is_some_and(|(sc, _)| !sc.eq_ignore_ascii_case(schema)) {
-            return None;
-        }
-        let context_name = match &from.alias {
-            Some(a) => format!("\"{}\"", a),
-            None => format!("\"{}\".\"{}\"", schema, from.table),
-        };
-        contexts.push(fire_crab_ods::ddl::RestoredViewContext { relation: from.table.clone(), context: (i + 2) as i64, context_name, kind: 0, package: None });
     }
-    let compiled = strip_public_qualifiers(select);
-    let blr = if cols.is_some() {
-        with_routine_default_cs(|| fire_crab_dsql::compile_view_select_named(&compiled))
-    } else {
-        with_routine_default_cs(|| fire_crab_dsql::compile_view_select(&compiled))
-    };
+    let blr = with_routine_default_cs(|| match cols.is_some() {
+        true => fire_crab_dsql::compile_view_select_named(&compiled),
+        false => fire_crab_dsql::compile_view_select(&compiled),
+    });
+    let blr = blr.or_else(|| with_routine_default_cs(|| fire_crab_dsql::compile_view_union(&compiled, out_cols.len())));
     let Some(blr) = blr else {
         refused("the union's BLR (outside the dsql crate's surface)");
         return None;
     };
-    if procedures {
-        contexts = view_contexts_from_blr(&blr)?;
-    }
+    let Some(contexts) = view_contexts_from_blr(&blr) else {
+        refused("the contexts of the union");
+        return None;
+    };
     let mut fields: Vec<fire_crab_ods::ddl::ViewFieldSpec> = Vec::with_capacity(out_cols.len());
     for (i, c) in out_cols.iter().enumerate() {
         let column = match &cols {
@@ -39850,11 +39836,13 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
     let mut params: Vec<Option<Descriptor>> = Vec::new();
     // (a view may call a stored function anywhere: its call runs where the
     // view is read, [reaches_stored_fn])
-    let (plan, _) = plan_source_calling(select, db, &mut params);
+    let by_position = db.as_ref().and_then(|d| argnames::by_position(select, d).ok().flatten());
+    let planned = by_position.as_deref().unwrap_or(select);
+    let (plan, _) = plan_source_calling(planned, db, &mut params);
     let _funcs = ViewFuncs::set(db);
     let plan = match plan {
         Some(plan) if !matches!(plan, Plan::Refused) => Some(plan),
-        plan => plan_procedures_select(&strip_public_qualifiers(select), db).map(|p| p.0).or(plan),
+        plan => plan_procedures_select(&strip_public_qualifiers(planned), db).map(|p| p.0).or(plan),
     };
     let Some(plan) = plan else {
         tr("the SELECT's plan");
@@ -40111,12 +40099,7 @@ fn plan_create_procedure_view(
         }
         let of = streams.get(i)?.as_ref().and_then(|(ctx, f)| Some((contexts.iter().find(|x| x.context == *ctx as i64)?, f)));
         // (one a derived table yields is an expression: `"Z" "PUBLIC"."PS"`)
-        let derived = of.filter(|(x, _)| x.context_name.contains("\" \"")).map(|(x, f)| {
-            let mut b = vec![5, 23, x.context as u8, f.len() as u8];
-            b.extend_from_slice(f.as_bytes());
-            b.push(76);
-            b
-        });
+        let derived = of.filter(|(x, _)| x.context_name.contains("\" \"")).map(|(x, f)| view_field_blr(&(x.context as u8, f.to_string())));
         let computed = blrs.get(i)?.as_ref().or(derived.as_ref());
         fields.push(match (of, computed) {
             (Some((of, field)), None) => {
@@ -40137,6 +40120,14 @@ fn plan_create_procedure_view(
         });
     }
     Some((Plan::CreateView { name: name.to_string(), blr, source: select.to_string(), fields, contexts, check: None }, Vec::new()))
+}
+
+/// A view's column that is a field of its stream, as an expression: blr_field.
+fn view_field_blr((context, field): &(u8, String)) -> Vec<u8> {
+    let mut b = vec![5, 23, *context, field.len() as u8];
+    b.extend_from_slice(field.as_bytes());
+    b.push(76);
+    b
 }
 
 /// The contexts a view's BLR names, as RDB$VIEW_RELATIONS rows: each relation
@@ -40164,6 +40155,14 @@ fn view_contexts_from_blr(blr: &[u8]) -> Option<Vec<fire_crab_ods::ddl::Restored
     // the streams of a subquery are no contexts of the view: of one open, how
     // many of its record selections are
     let mut inside: Option<u32> = None;
+    // the blr_select_procedures open: each one's package and name
+    let mut selected: Vec<(Option<String>, String)> = Vec::new();
+    let string = |i: &mut usize| -> Option<String> {
+        let n = byte(toks.get(*i)?)? as usize;
+        let s = toks.get(*i + 1..*i + 1 + n)?.iter().map(|t| byte(t)).collect::<Option<Vec<u8>>>()?;
+        *i += 1 + n;
+        String::from_utf8(s).ok()
+    };
     while i < toks.len() {
         // (`blr_literal, blr_text, ..` prints two to a token)
         let op = toks[i].split_whitespace().last().unwrap_or("");
@@ -40174,10 +40173,33 @@ fn view_contexts_from_blr(blr: &[u8]) -> Option<Vec<fire_crab_ods::ddl::Restored
         inside = match (inside, op) {
             (None, "blr_any" | "blr_unique" | "blr_ansi_any" | "blr_ansi_all" | "blr_via" | "blr_exists") => Some(0),
             (Some(n), "blr_rse" | "blr_rs_stream" | "blr_lateral_rse") => Some(n + 1),
+            // (two blr_ends of their own)
+            (Some(n), "blr_select_procedure" | "blr_invoke_function") => Some(n + 2),
             (Some(0 | 1), "blr_end") => None,
             (Some(n), "blr_end") => Some(n - 1),
             (n, _) => n,
         };
+        match op {
+            "blr_select_procedure" => selected.push((None, String::new())),
+            "blr_invsel_procedure_id_package" => selected.last_mut()?.0 = Some(string(&mut i)?),
+            "blr_invsel_procedure_id_name" => selected.last_mut()?.1 = string(&mut i)?,
+            "blr_invsel_procedure_context" => {
+                let (package, relation) = selected.pop()?;
+                let context = byte(toks.get(i)?)? as i64;
+                i += 2;
+                let context_name = if toks.get(i).is_some_and(|t| *t == "blr_invsel_procedure_alias") {
+                    i += 1;
+                    string(&mut i)?
+                } else {
+                    let whole = package.iter().chain([&relation]).map(|n| format!("\"{n}\""));
+                    format!("\"PUBLIC\".{}", whole.collect::<Vec<_>>().join("."))
+                };
+                if inside.is_none() {
+                    out.push(fire_crab_ods::ddl::RestoredViewContext { relation, context, context_name, kind: 2, package });
+                }
+            }
+            _ => {}
+        }
         let parts = match op {
             "blr_relation" => 1,
             "blr_relation2" => 2,
@@ -40193,17 +40215,7 @@ fn view_contexts_from_blr(blr: &[u8]) -> Option<Vec<fire_crab_ods::ddl::Restored
             }
             _ => continue,
         };
-        let mut strings: Vec<String> = Vec::new();
-        for _ in 0..parts {
-            let n = byte(toks.get(i)?)? as usize;
-            i += 1;
-            let mut s = Vec::with_capacity(n);
-            for _ in 0..n {
-                s.push(byte(toks.get(i)?)?);
-                i += 1;
-            }
-            strings.push(String::from_utf8(s).ok()?);
-        }
+        let mut strings = (0..parts).map(|_| string(&mut i)).collect::<Option<Vec<String>>>()?;
         let ctx = byte(toks.get(i)?)? as i64;
         i += 1;
         // (a procedure: its package first)
@@ -40302,15 +40314,26 @@ fn plan_create_derived_view(
     let (blr, col_blrs) = match with_routine_default_cs(|| fire_crab_dsql::compile_view_aggregate(&written, out_cols.len())) {
         Some((blr, cols)) => (blr, cols.into_iter().map(Some).collect::<Vec<_>>()),
         None => {
-            let Some(blr) = with_routine_default_cs(|| fire_crab_dsql::compile_view_select(&compiled)) else {
+            let plain = with_routine_default_cs(|| {
+                Some((fire_crab_dsql::compile_view_select(&compiled)?, fire_crab_dsql::compile_view_columns(&written)?))
+            });
+            // (windows over it, an ORDER BY: as a statement's)
+            let statement = || {
+                fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, &written));
+                let (n, w) = (out_cols.len(), &written);
+                let whole = with_routine_default_cs(|| {
+                    Some((fire_crab_dsql::compile_view_statement(w, n)?, fire_crab_dsql::view_stream_columns(w, n)?))
+                });
+                fire_crab_dsql::set_catalog(Vec::new());
+                let ((blr, cols), streams) = whole?;
+                let cols = cols.into_iter().zip(&streams).map(|(c, s)| c.or_else(|| s.as_ref().map(view_field_blr))).collect();
+                Some((blr, cols))
+            };
+            let Some(whole) = plain.or_else(statement) else {
                 tr("the BLR of a derived table (outside the dsql crate's surface)");
                 return None;
             };
-            let Some(col_blrs) = with_routine_default_cs(|| fire_crab_dsql::compile_view_columns(&written)) else {
-                tr("the column BLR over a derived table");
-                return None;
-            };
-            (blr, col_blrs)
+            whole
         }
     };
     if col_blrs.len() != out_cols.len() {
@@ -152490,6 +152513,8 @@ fn psql_plan_into(
     // FOR UPDATE / WITH LOCK as the DSQL path takes them ([strip_row_locking]):
     // `SELECT Y FROM T WHERE X = 1 WITH LOCK INTO C` was a WHERE that did not
     // parse (core_5555)
+    let by_position = db.as_ref().and_then(|d| argnames::by_position(sql, d).ok().flatten());
+    let sql = by_position.as_deref().unwrap_or(sql);
     let delocked = strip_row_locking(sql, db);
     let sql = delocked.as_deref().unwrap_or(sql);
     // a stored function's call in a CONDITION is read as one only when asked
@@ -153304,7 +153329,12 @@ fn run_dyn_statement(
     }
     // a DYNAMIC statement carries user comments like a wire one - the
     // fourth entry beside the three wire decode sites
-    let sql = entry_strip_comments(sql);
+    let mut sql = entry_strip_comments(sql);
+    if let Some(d) = db.as_ref() {
+        if let Some(t) = argnames::by_position(&sql, d).map_err(psql_raise)? {
+            sql = t;
+        }
+    }
     let sql = sql.trim();
     if sql.is_empty() {
         return Err(psql_raise(EvalErr::EmptyStatementText));
@@ -153592,7 +153622,7 @@ fn body_seen_through(db: &Database, parsed: Result<fire_crab_exe::Request, Strin
         };
         let slots = |n: u8| sub.request.messages.iter().find(|(m, _)| *m == n).map_or(0, |(_, s)| s.len() / 2);
         let left_out = sub.defaults.get(call.given..).is_some_and(|rest| rest.iter().all(Option::is_some));
-        if slots(0) != call.given && !left_out || slots(1) != call.taken {
+        if slots(0) != call.given && !left_out && !call.named || slots(1) != call.taken {
             return Err(format!("{} called with another number of arguments", call.name));
         }
     }
@@ -153624,6 +153654,7 @@ fn procedure_called(db: &Database, name: &str, may_write: bool) -> Result<std::s
         places: Vec::new(),
         // (one of the session's or the clock's is the source interpreter's)
         defaults: meta.ins.iter().map(|p| p.default.clone().map(fire_crab_exe::Expr::Literal)).collect(),
+        inputs: meta.ins.iter().map(|p| p.name.clone()).collect(),
     }))
 }
 
@@ -166674,7 +166705,14 @@ fn after_auth(
                 if crate::trace::any() {
                     trace_stmt_start(0, &raw_text, op_tr, false, false);
                 }
-                let text = rewrite_entry_literals(entry_strip_comments(&raw_text), att_cs.id);
+                let mut text = rewrite_entry_literals(entry_strip_comments(&raw_text), att_cs.id);
+                match database.as_ref().map_or(Ok(None), |d| argnames::by_position(&text, d)) {
+                    Ok(t) => text = t.unwrap_or(text),
+                    Err(e) => {
+                        respond_eval_error(&mut s, &mut enc, &e)?;
+                        continue;
+                    }
+                }
                 // THE SAME TWO GUARDS THE PREPARE PATH APPLIES. These
                 // are properties of the STATEMENT TEXT, so every entry
                 // point that accepts text owes them: a deep expression
@@ -166900,7 +166938,14 @@ fn after_auth(
                 if crate::trace::any() {
                     trace_stmt_start(0, &raw_text, op_tr, false, false);
                 }
-                let text = rewrite_entry_literals(entry_strip_comments(&raw_text), att_cs.id);
+                let mut text = rewrite_entry_literals(entry_strip_comments(&raw_text), att_cs.id);
+                match database.as_ref().map_or(Ok(None), |d| argnames::by_position(&text, d)) {
+                    Ok(t) => text = t.unwrap_or(text),
+                    Err(e) => {
+                        respond_eval_error(&mut s, &mut enc, &e)?;
+                        continue;
+                    }
+                }
                 // THE SAME TWO GUARDS THE PREPARE PATH APPLIES. These
                 // are properties of the STATEMENT TEXT, so every entry
                 // point that accepts text owes them: a deep expression
@@ -167129,6 +167174,13 @@ fn after_auth(
                 if take_pending_cancel() {
                     respond_eval_error(&mut s, &mut enc, &EvalErr::Cancelled)?;
                     continue;
+                }
+                match database.as_ref().map_or(Ok(None), |d| argnames::by_position(&stmt_sql, d)) {
+                    Ok(t) => stmt_sql = t.unwrap_or(stmt_sql),
+                    Err(e) => {
+                        respond_eval_error(&mut s, &mut enc, &e)?;
+                        continue;
+                    }
                 }
                 prime_ctx_tx(&mut database, &stmt_sql);
                 last_dml = (0, 0, 0);

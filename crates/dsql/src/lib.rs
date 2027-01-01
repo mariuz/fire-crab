@@ -1594,6 +1594,8 @@ enum Tok {
     Dot,
     Colon,
     Semi,
+    /// `=>`: an argument's name before its value
+    Arrow,
     /// `[` / `]` - an ARRAY element's subscript list
     LBracket,
     RBracket,
@@ -1820,6 +1822,10 @@ fn lex(sql: &str) -> Option<Vec<Tok>> {
             ';' => {
                 out.push(Tok::Semi);
                 i += 1;
+            }
+            '=' if b.get(i + 1) == Some(&'>') => {
+                out.push(Tok::Arrow);
+                i += 2;
             }
             '=' => {
                 out.push(Tok::Cmp(CmpOp::Eql));
@@ -2296,12 +2302,11 @@ struct P<'a> {
     /// parallel: each one's source map
     sub_debug: Vec<SubDebug>,
     /// DECLAREd sub-procedures in scope: (name, ins, outs)
-    /// ...and a nested procedure: inputs, outputs, inputs with no default
-    sub_procs: Vec<(String, usize, usize, usize)>,
+    /// ...its inputs, each with whether it has a default, and how many outputs
+    sub_procs: Vec<(String, Vec<(String, bool)>, usize)>,
     /// DECLAREd sub-functions in scope: (name, args)
-    /// a nested function: its name, how many inputs it has, how many of
-    /// them have no default
-    sub_funcs: Vec<(String, usize, usize)>,
+    /// a nested function: its name and its inputs
+    sub_funcs: Vec<(String, Vec<(String, bool)>)>,
     /// context of stream index 0: 1 in view BLR, 0 in procedure
     /// bodies (probed - the FOR SELECT stream is context 0)
     base: u8,
@@ -2779,7 +2784,7 @@ impl<'a> P<'a> {
             name = beside;
         }
         // one the routine declares: its own columns, under a name after a dot
-        let declared = self.sub_procs.iter().find(|p| p.0 == name).map(|p| (p.1, p.3));
+        let declared = self.sub_procs.iter().find(|p| p.0 == name).map(|p| p.1.clone());
         if declared.is_some() {
             name = format!(".{name}");
             catalog_columns(&name)?;
@@ -2787,26 +2792,14 @@ impl<'a> P<'a> {
         // `name(args)`: a selectable procedure as the source
         let proc_args = if matches!(self.t.get(self.i), Some(Tok::LParen)) {
             self.i += 1;
-            let mut args = Vec::new();
-            if !matches!(self.t.get(self.i), Some(Tok::RParen)) {
-                loop {
-                    args.push(self.val()?);
-                    match self.t.get(self.i)? {
-                        Tok::Comma => self.i += 1,
-                        Tok::RParen => break,
-                        _ => return None,
-                    }
-                }
-            }
-            self.i += 1; // )
-            Some(args)
+            Some(self.call_arguments()?)
         } else if is_argless_procedure(&name) || name.contains('.') {
             Some(Vec::new())
         } else {
             None
         };
-        if let (Some((total, needed)), Some(args)) = (declared, &proc_args) {
-            if args.len() > total || args.len() < needed {
+        if let (Some(params), Some(args)) = (declared, &proc_args) {
+            if !nested_fits(args, &params) {
                 return None;
             }
         }
@@ -2905,6 +2898,44 @@ impl<'a> P<'a> {
         })
     }
 
+    /// The arguments of a call, its parenthesis open, up to the closing one:
+    /// `1, DEFAULT, C => 2`. Those with a name come last.
+    fn call_arguments(&mut self) -> Option<Vec<Val>> {
+        let mut args: Vec<Val> = Vec::new();
+        if matches!(self.t.get(self.i), Some(Tok::RParen)) {
+            self.i += 1;
+            return Some(args);
+        }
+        loop {
+            let name = match (self.t.get(self.i), self.t.get(self.i + 1)) {
+                (Some(Tok::Ident(n)), Some(Tok::Arrow)) => Some(n.clone()),
+                _ => None,
+            };
+            if name.is_some() {
+                self.i += 2;
+            } else if args.last().is_some_and(|a| argument(a).0.is_some()) {
+                return None;
+            }
+            let value = match (self.t.get(self.i), self.t.get(self.i + 1)) {
+                (Some(Tok::Ident(d)), Some(Tok::Comma | Tok::RParen)) if d == "DEFAULT" => {
+                    self.i += 1;
+                    Val::SysFn(DEFAULT_ARG.into(), Vec::new())
+                }
+                _ => self.val()?,
+            };
+            args.push(match name {
+                Some(n) => Val::SysFn(format!("{DEFAULT_ARG}{n}"), vec![value]),
+                None => value,
+            });
+            self.i += 1;
+            match self.t.get(self.i - 1)? {
+                Tok::Comma => {}
+                Tok::RParen => return Some(args),
+                _ => return None,
+            }
+        }
+    }
+
     /// `(<value>, ..)`, each a literal, a variable, or arithmetic over them.
     fn plain_arguments(&mut self) -> Option<Vec<Val>> {
         fn plain(v: &Val) -> bool {
@@ -2916,17 +2947,7 @@ impl<'a> P<'a> {
             }
         }
         self.i += 1; // (
-        let mut args = Vec::new();
-        while !matches!(self.t.get(self.i), Some(Tok::RParen)) {
-            args.push(self.val().filter(plain)?);
-            match self.t.get(self.i)? {
-                Tok::Comma => self.i += 1,
-                Tok::RParen => {}
-                _ => return None,
-            }
-        }
-        self.i += 1;
-        Some(args)
+        self.call_arguments().filter(|args| args.iter().all(|a| is_default(a) || plain(argument(a).1)))
     }
 
     /// A derived table: pass-through column list, ONE underlying
@@ -4594,22 +4615,7 @@ impl<'a> P<'a> {
                     self.i += 1;
                     if matches!(self.t.get(self.i), Some(Tok::LParen)) {
                         self.i += 1;
-                        let mut args = Vec::new();
-                        if matches!(self.t.get(self.i), Some(Tok::RParen)) {
-                            self.i += 1;
-                        } else {
-                            loop {
-                                args.push(self.val()?);
-                                match self.t.get(self.i)? {
-                                    Tok::Comma => self.i += 1,
-                                    Tok::RParen => {
-                                        self.i += 1;
-                                        break;
-                                    }
-                                    _ => return None,
-                                }
-                            }
-                        }
+                        let args = self.call_arguments()?;
                         return Some(Val::PkgFn(first, f, args));
                     }
                     let first = match &self.written {
@@ -4820,31 +4826,11 @@ impl<'a> P<'a> {
         // a DECLAREd sub-function shadows nothing the surface knows:
         // parse its counted arguments - a zero-arg call still emits
         // the argument tag with count 0 (probed)
-        if let Some((n_args, needed)) = self
-            .sub_funcs
-            .iter()
-            .find(|(n, ..)| n == name)
-            .map(|(_, a, b)| (*a, *b))
-        {
+        if let Some(params) = self.sub_funcs.iter().find(|(n, ..)| n == name).map(|f| f.1.clone()) {
             self.i += 1; // (
-            let mut args = Vec::new();
-            if matches!(self.t.get(self.i), Some(Tok::RParen)) {
-                self.i += 1;
-            } else {
-                loop {
-                    args.push(self.val()?);
-                    match self.t.get(self.i)? {
-                        Tok::Comma => self.i += 1,
-                        Tok::RParen => {
-                            self.i += 1;
-                            break;
-                        }
-                        _ => return None,
-                    }
-                }
-            }
+            let args = self.call_arguments()?;
             // (the older call verb of a nested body: unmeasured with fewer)
-            if args.len() > n_args || args.len() < if self.in_sub { n_args } else { needed } {
+            if self.in_sub && !any_named(&args) && args.len() < params.len() || !nested_fits(&args, &params) {
                 return None;
             }
             return Some(Val::SubFn(name.to_string(), args));
@@ -4860,24 +4846,9 @@ impl<'a> P<'a> {
                 self.pkg_members.iter().find(|(m, ..)| m == name)
             {
                 self.i += 1; // (
-                let mut args = Vec::new();
-                if matches!(self.t.get(self.i), Some(Tok::RParen)) {
-                    self.i += 1;
-                } else {
-                    loop {
-                        args.push(self.val()?);
-                        match self.t.get(self.i)? {
-                            Tok::Comma => self.i += 1,
-                            Tok::RParen => {
-                                self.i += 1;
-                                break;
-                            }
-                            _ => return None,
-                        }
-                    }
-                }
+                let args = self.call_arguments()?;
                 // (an omitted argument is the callee's default, at run)
-                if args.len() < required || args.len() > total {
+                if !arity_fits(&args, total, required) {
                     return None;
                 }
                 return Some(Val::PkgFn(pkg, name.to_string(), args));
@@ -4888,23 +4859,8 @@ impl<'a> P<'a> {
         // dispatch and refuses there, as the engine does)
         if let Some(&(_, total, required)) = self.plain_funcs.iter().find(|(m, _, _)| m == name) {
             self.i += 1; // (
-            let mut args = Vec::new();
-            if matches!(self.t.get(self.i), Some(Tok::RParen)) {
-                self.i += 1;
-            } else {
-                loop {
-                    args.push(self.val()?);
-                    match self.t.get(self.i)? {
-                        Tok::Comma => self.i += 1,
-                        Tok::RParen => {
-                            self.i += 1;
-                            break;
-                        }
-                        _ => return None,
-                    }
-                }
-            }
-            if args.len() < required || args.len() > total {
+            let args = self.call_arguments()?;
+            if !arity_fits(&args, total, required) {
                 // too few (a required argument is missing) or too many
                 // refuses, as the engine does; the omitted DEFAULTED tail is
                 // filled by the executor from the callee's catalog at run
@@ -8096,6 +8052,7 @@ fn emit_val_node(out: &mut Vec<u8>, v: &Val) {
             out.extend_from_slice(&(s.len() as u16).to_le_bytes());
             out.extend_from_slice(s.as_bytes());
         }
+        Val::SysFn(name, args) if name == DEFAULT_ARG && args.is_empty() => out.push(0xE3), // blr_default_arg
         Val::SysFn(name, args) => {
             out.push(186); // blr_sys_function
             out.put_name(&name);
@@ -8130,6 +8087,14 @@ fn emit_val_node(out: &mut Vec<u8>, v: &Val) {
         // a captured window call is always rebuilt to a window fid before
         // the emitter runs (only the window builder consumes WinRef items)
         Val::WinRef(_) => unreachable!("a window reference reached the emitter"),
+        Val::Fn(name, args) if any_named(args) => {
+            emit_invocation(out, blr::INVOKE_FUNCTION, None, name, false, args);
+            out.push(blr::END);
+        }
+        Val::PkgFn(pkg, name, args) if any_named(args) => {
+            emit_invocation(out, blr::INVOKE_FUNCTION, Some(pkg), name, false, args);
+            out.push(blr::END);
+        }
         Val::Fn(name, args) => {
             out.push(blr::FUNCTION);
             out.put_name(&name);
@@ -8147,7 +8112,7 @@ fn emit_val_node(out: &mut Vec<u8>, v: &Val) {
                 emit_val(out, a);
             }
         }
-        Val::SubFn(name, args) if IN_SUB.with(|s| s.get()) => {
+        Val::SubFn(name, args) if IN_SUB.with(|s| s.get()) && !any_named(args) => {
             out.push(blr::SUBFUNC);
             out.put_name(&name);
             out.push(args.len() as u8);
@@ -8156,17 +8121,7 @@ fn emit_val_node(out: &mut Vec<u8>, v: &Val) {
             }
         }
         Val::SubFn(name, args) => {
-            out.push(blr::INVOKE_FUNCTION);
-            out.push(1); // id clause
-            out.push(4); // ... a subroutine
-            out.push(3); // ... by name
-            out.put_name(&name);
-            out.push(blr::END);
-            out.push(3); // argument values
-            out.extend_from_slice(&(args.len() as u16).to_le_bytes());
-            for a in args {
-                emit_val(out, a);
-            }
+            emit_invocation(out, blr::INVOKE_FUNCTION, None, name, true, args);
             out.push(blr::END);
         }
         Val::BoolVal(b) => {
@@ -8696,6 +8651,9 @@ fn emit_derived_procedure(out: &mut Vec<u8>, name: &str, args: &[Val], inner_ali
         (Some(z), Some(own)) => Some(format!("\"{z}\" {own}")),
         (Some(z), None) => Some(format!("\"{z}\" \"PUBLIC\".\"{name}\"")),
     };
+    if any_named(args) {
+        return emit_selected(out, name, false, args, ctx, text.as_deref());
+    }
     out.push(if text.is_some() { blr::PROCEDURE2 } else { blr::PROCEDURE });
     out.put_name(&name);
     if let Some(text) = text {
@@ -8706,6 +8664,113 @@ fn emit_derived_procedure(out: &mut Vec<u8>, name: &str, args: &[Val], inner_ali
     for a in args {
         emit_val(out, a);
     }
+}
+
+/// How an argument that is not a plain value stands among the others, as a
+/// function no name can spell: `DEFAULT` is this one without arguments, and
+/// `B => <value>` is this and the name, of the value.
+const DEFAULT_ARG: &str = "=>";
+
+/// An argument's name, if it has one, and its value.
+fn argument(a: &Val) -> (Option<&str>, &Val) {
+    match a {
+        Val::SysFn(f, v) if v.len() == 1 => match f.strip_prefix(DEFAULT_ARG) {
+            Some(name) => (Some(name), &v[0]),
+            None => (None, a),
+        },
+        _ => (None, a),
+    }
+}
+
+fn is_default(a: &Val) -> bool {
+    matches!(argument(a).1, Val::SysFn(f, _) if f == DEFAULT_ARG)
+}
+
+fn any_named(args: &[Val]) -> bool {
+    args.last().is_some_and(|a| argument(a).0.is_some())
+}
+
+/// May a routine with so many parameters, and so many that have no default, be
+/// called so? (What is given by name, and whether it has the default asked
+/// for, is for whoever knows the parameters.)
+fn arity_fits(args: &[Val], total: usize, needed: usize) -> bool {
+    args.len() <= total && (args.len() >= needed || any_named(args))
+}
+
+/// ...and here they are known: each name and whether it has a default.
+fn nested_fits(args: &[Val], params: &[(String, bool)]) -> bool {
+    let positional = args.iter().take_while(|a| argument(a).0.is_none()).count();
+    let mut given = vec![false; params.len()];
+    for (i, a) in args.iter().enumerate() {
+        let at = match argument(a).0 {
+            None => Some(i).filter(|i| *i < params.len()),
+            Some(n) => params.iter().position(|p| p.0 == n),
+        };
+        let Some(at) = at.filter(|at| !given[*at] && (*at >= positional || i < positional)) else { return false };
+        given[at] = true;
+    }
+    params.iter().zip(&given).all(|(p, g)| *g || p.1)
+}
+
+/// blr_invoke_function, blr_invoke_procedure and blr_select_procedure, up to
+/// and with their arguments: what calls a routine declared in the body, and
+/// any with an argument by name.
+fn emit_invocation(out: &mut Vec<u8>, verb: u8, package: Option<&str>, name: &str, nested: bool, args: &[Val]) {
+    out.extend_from_slice(&[verb, 1]);
+    if nested {
+        out.push(4);
+    }
+    if let Some(package) = package {
+        out.push(2);
+        out.put_name(package);
+    }
+    out.push(3);
+    out.put_name(name);
+    out.push(blr::END);
+    let names: Vec<&str> = args.iter().filter_map(|a| argument(a).0).collect();
+    if !names.is_empty() {
+        out.push(2);
+        out.extend_from_slice(&(names.len() as u16).to_le_bytes());
+        for n in names {
+            out.put_name(n);
+        }
+    }
+    if !args.is_empty() || verb == blr::INVOKE_FUNCTION {
+        out.push(3);
+        out.extend_from_slice(&(args.len() as u16).to_le_bytes());
+        for a in args {
+            emit_val(out, argument(a).1);
+        }
+    }
+}
+
+/// ...blr_select_procedure, whole.
+fn emit_selected(out: &mut Vec<u8>, name: &str, nested: bool, args: &[Val], ctx: u8, alias: Option<&str>) {
+    let (package, name) = match name.split_once('.') {
+        Some((p, n)) if !nested => (Some(p), n),
+        _ => (None, name),
+    };
+    emit_invocation(out, 0xE2, package, name, nested, args);
+    out.push(8);
+    out.extend_from_slice(&u16::from(ctx).to_le_bytes());
+    if let Some(a) = alias {
+        out.push(9);
+        out.put_name(a);
+    }
+    out.push(blr::END);
+}
+
+/// ...and blr_invoke_procedure.
+fn emit_invoked(out: &mut Vec<u8>, package: Option<&str>, name: &str, nested: bool, ins: &[Val], outs: &[u16]) {
+    emit_invocation(out, blr::INVOKE_PROCEDURE, package, name, nested, ins);
+    if !outs.is_empty() {
+        out.push(5); // output variables
+        out.extend_from_slice(&(outs.len() as u16).to_le_bytes());
+        for o in outs {
+            emit_target(out, o);
+        }
+    }
+    out.push(blr::END);
 }
 
 fn emit_sub_sort(out: &mut Vec<u8>, sub: &SubQ) {
@@ -8742,7 +8807,7 @@ fn emit_stream(out: &mut Vec<u8>, st: &Stream, ctx: u8) {
             None => own,
         };
         // (from another declared beside it: the older verb, measured)
-        if IN_SUB.with(|s| s.get()) {
+        if IN_SUB.with(|s| s.get()) && !any_named(args) {
             out.push(0xCE); // blr_subproc
             out.put_name(name);
             out.put_name(alias.as_deref().unwrap_or(""));
@@ -8753,23 +8818,7 @@ fn emit_stream(out: &mut Vec<u8>, st: &Stream, ctx: u8) {
             }
             return;
         }
-        out.extend_from_slice(&[0xE2, 1, 4, 3]); // blr_select_procedure, its id: nested, name
-        out.put_name(name);
-        out.push(blr::END);
-        if !args.is_empty() {
-            out.push(3);
-            out.extend_from_slice(&(args.len() as u16).to_le_bytes());
-            for a in args {
-                emit_val(out, a);
-            }
-        }
-        out.push(8);
-        out.extend_from_slice(&u16::from(ctx).to_le_bytes());
-        if let Some(a) = alias {
-            out.push(9);
-            out.put_name(&a);
-        }
-        out.push(blr::END);
+        emit_selected(out, name, true, args, ctx, alias.as_deref());
         return;
     }
     if let Some(args) = &st.proc_args {
@@ -8790,6 +8839,9 @@ fn emit_stream(out: &mut Vec<u8>, st: &Stream, ctx: u8) {
             Some(c) => Some(format!("\"{c}\" {}", own.unwrap_or_else(|| format!("\"PUBLIC\".\"{}\"", st.name.replace('.', "\".\""))))),
             None => own,
         };
+        if any_named(args) {
+            return emit_selected(out, &st.name, false, args, ctx, alias.as_deref());
+        }
         match alias {
             None => named(blr::PROCEDURE, blr::PROCEDURE3),
             Some(a) => {
@@ -9102,6 +9154,19 @@ fn view_column(v: &Val) -> Vec<u8> {
     b.push(blr::EOC);
     b
 }
+/// ...and one of a UNION, whose columns are the union's own.
+pub fn compile_view_union(sql: &str, ncols: usize) -> Option<Vec<u8>> {
+    let fs = view_statement(sql, ncols)?;
+    fs.union_.as_ref()?;
+    if fs.cursor.is_some() || fs.lock || fs.recurse.is_some() {
+        return None;
+    }
+    let mut out = vec![blr::VERSION5];
+    emit_for_rse(&mut out, &fs);
+    out.push(blr::EOC);
+    Some(out)
+}
+
 
 /// A view's BLR and its columns' - `None` for a plain field of a stream -
 /// built as a statement's: FIRST and ORDER BY, windows, aggregates over joins,
@@ -13635,9 +13700,9 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
     p.in_func = func;
     if let Some(name) = p.sub_name.take() {
         if func {
-            p.sub_funcs.push((name, inputs.len(), inputs.len()));
+            p.sub_funcs.push((name, inputs.iter().map(|i| (i.0.clone(), false)).collect()));
         } else {
-            p.sub_procs.push((name, inputs.len(), params.len(), inputs.len()));
+            p.sub_procs.push((name, inputs.iter().map(|i| (i.0.clone(), false)).collect(), params.len()));
         }
     }
     if !p.kw("AS") {
@@ -15058,6 +15123,8 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
             }
         }
         TrigStmt::Suspend(n) => emit_send(out, *n, 1),
+        TrigStmt::ExecProc(name, ins, outs) if any_named(ins) => emit_invoked(out, None, name, false, ins, outs),
+        TrigStmt::PkgCall(pkg, name, ins, outs) if any_named(ins) => emit_invoked(out, Some(pkg), name, false, ins, outs),
         TrigStmt::ExecProc(name, ins, outs) => {
             out.push(blr::EXEC_PROC);
             out.put_name(&name);
@@ -15263,7 +15330,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
                 emit_target(out, vi);
             }
         }
-        TrigStmt::SubCall(name, ins, outs) if IN_SUB.with(|s| s.get()) => {
+        TrigStmt::SubCall(name, ins, outs) if IN_SUB.with(|s| s.get()) && !any_named(ins) => {
             out.push(blr::EXEC_SUBPROC);
             out.put_name(&name);
             out.extend_from_slice(&(ins.len() as u16).to_le_bytes());
@@ -15275,29 +15342,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
                 emit_target(out, vi);
             }
         }
-        TrigStmt::SubCall(name, ins, outs) => {
-            out.push(blr::INVOKE_PROCEDURE);
-            out.push(1); // id clause
-            out.push(4); // ... a subroutine
-            out.push(3); // ... by name
-            out.put_name(&name);
-            out.push(blr::END);
-            if !ins.is_empty() {
-                out.push(3); // input values
-                out.extend_from_slice(&(ins.len() as u16).to_le_bytes());
-                for v in ins {
-                    emit_val(out, v);
-                }
-            }
-            if !outs.is_empty() {
-                out.push(5); // output variables
-                out.extend_from_slice(&(outs.len() as u16).to_le_bytes());
-                for vi in outs {
-                    emit_target(out, vi);
-                }
-            }
-            out.push(blr::END);
-        }
+        TrigStmt::SubCall(name, ins, outs) => emit_invoked(out, None, name, true, ins, outs),
         TrigStmt::ExecInto { sql, vars, run } => {
             if let Some((label, _)) = run {
                 out.push(blr::LABEL);
@@ -16850,12 +16895,8 @@ impl<'a> P<'a> {
         if agg_expr_ahead && has_wins {
             return None;
         }
-        // a DERIVED stream beside a window: unprobed; a GROUP BY over an
-        // EXPRESSION item of one: unprobed (the aggregate, FIRST / SKIP and
+        // a GROUP BY over an EXPRESSION item of a derived table: unprobed (the aggregate, FIRST / SKIP and
         // join shapes are measured - the nested rse stands as the stream)
-        if stream.derived.is_some() && has_wins {
-            return None;
-        }
         if grouped
             && stream.derived.as_ref().is_some_and(|d| {
                 d.cols.iter().any(|(_, c)| matches!(c, DCol::Expr(_) | DCol::Fid(Val::DerivedWrapN(..))))
@@ -18462,7 +18503,9 @@ impl<'a> P<'a> {
         } else {
             bo.selectable as u8
         });
-        let mut needed = bo.ins.len();
+        let params: Vec<(String, bool)> = (bo.ins.iter().enumerate())
+            .map(|(k, (n, _))| (n.clone(), bo.in_defaults.get(k).is_some_and(|d| d.is_some())))
+            .collect();
         for (inputs, list) in [(true, &bo.ins), (false, &bo.outs)] {
             blob.extend_from_slice(&(list.len() as u16).to_le_bytes());
             for (k, (n, _)) in list.iter().enumerate() {
@@ -18470,7 +18513,6 @@ impl<'a> P<'a> {
                 match bo.in_defaults.get(k).and_then(|d| d.as_ref()).filter(|_| inputs) {
                     // the value of its default stands beside the name
                     Some(source) => {
-                        needed = needed.min(k);
                         blob.push(1);
                         emit_val(&mut blob, &literal_default(source)?);
                     }
@@ -18493,9 +18535,9 @@ impl<'a> P<'a> {
             if let Some((_, d)) = bo.outs.first() {
                 FUNC_TYPES.with(|f| f.borrow_mut().insert(0, (format!("declared {name}"), *d)));
             }
-            self.sub_funcs.push((name, bo.ins.len(), needed));
+            self.sub_funcs.push((name, params));
         } else {
-            self.sub_procs.push((name, bo.ins.len(), bo.outs.len(), needed));
+            self.sub_procs.push((name, params, bo.outs.len()));
         }
         Some(idx)
     }
@@ -21767,17 +21809,7 @@ impl<'a> P<'a> {
             let mut ins = Vec::new();
             if matches!(self.t.get(self.i), Some(Tok::LParen)) {
                 self.i += 1;
-                loop {
-                    ins.push(self.val()?);
-                    match self.t.get(self.i)? {
-                        Tok::Comma => self.i += 1,
-                        Tok::RParen => {
-                            self.i += 1;
-                            break;
-                        }
-                        _ => return None,
-                    }
-                }
+                ins = self.call_arguments()?;
             } else if !matches!(self.t.get(self.i), Some(Tok::Semi) | None)
                 && !matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "RETURNING_VALUES")
             {
@@ -21833,13 +21865,8 @@ impl<'a> P<'a> {
             }
             // a DECLAREd sub-procedure takes the invoke_procedure
             // verb, count-checked against its declaration
-            if let Some((ni, no, needed)) = self
-                .sub_procs
-                .iter()
-                .find(|(n, ..)| n == &name)
-                .map(|(_, i, o, d)| (*i, *o, *d))
-            {
-                if ins.len() > ni || ins.len() < if self.in_sub { ni } else { needed } || outs.len() != no {
+            if let Some((_, params, no)) = self.sub_procs.iter().find(|(n, ..)| n == &name) {
+                if self.in_sub && !any_named(&ins) && ins.len() < params.len() || !nested_fits(&ins, params) || outs.len() != *no {
                     return None;
                 }
                 return Some(TrigStmt::SubCall(name, ins, outs));

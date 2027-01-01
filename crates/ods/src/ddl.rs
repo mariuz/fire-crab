@@ -14631,6 +14631,10 @@ pub fn store_dependencies_deferred(file: &mut crate::Image, page_size: usize, ki
                             ctx.insert(*c, CtxBind::Procedure(name));
                         }
                     }
+                    crate::blr::DepEvent::MemberArg { function, package, name, arg } => {
+                        let name = package.as_ref().map_or_else(|| name.clone(), |p| packaged_name(p, name));
+                        deps.push((name, if *function { 15 } else { 5 }, Some(arg.clone())));
+                    }
                     crate::blr::DepEvent::Domain { name: d } => deps.push((d.clone(), 9, None)),
                     crate::blr::DepEvent::RelField { relation: r, field: f } => {
                         deps.push((r.clone(), rel_type(file, r), Some(f.clone())));
