@@ -220,6 +220,13 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
+## v0.5.101 — 2027-01-01
+
+The collations of the single-byte character sets, and the attributes a collation
+of theirs takes.
+The full sweep: 720 gates, 32,015 checks the same as the engine.
+The upstream suite: 1545 of 2892.
+
 ## 2027-01-01 — the national collations (`ods`, `dsql`, `exe`, `wire`)
 
 - **Converted**: every collation of the single-byte character sets (`DE_DE`, `PXW_CSY`, `WIN_CZ_CI_AI`,
