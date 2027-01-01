@@ -221,6 +221,13 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
+## v0.5.102 — 2027-01-01
+
+Collations of domains, computed columns and views; collated sorts and joins by weights;
+a column of a domain changes its type without changing the domain.
+The full sweep: 721 gates, 32,035 checks the same as the engine.
+The upstream suite: 1550 of 2892.
+
 ## 2027-01-01 — collations of domains, computed columns and views (`ods`, `dsql`, `exe`, `wire`)
 
 - **Fixed, serious**: `ALTER TABLE T ALTER C TYPE ..` of a column of a domain changed the DOMAIN, and with it every

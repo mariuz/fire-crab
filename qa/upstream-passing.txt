@@ -148,6 +148,7 @@ tests.bugs.core_1409_test::test_1
 tests.bugs.core_1419_test::test_1
 tests.bugs.core_1428_test::test_1
 tests.bugs.core_1431_test::test_1
+tests.bugs.core_1432_test::test_1
 tests.bugs.core_1434_test::test_1
 tests.bugs.core_1436_test::test_1
 tests.bugs.core_1453_test::test_1
@@ -312,6 +313,7 @@ tests.bugs.core_2907_test::test_1
 tests.bugs.core_2912_test::test_1
 tests.bugs.core_2913_test::test_1
 tests.bugs.core_2920_test::test_1
+tests.bugs.core_2923_test::test_1
 tests.bugs.core_2929_test::test_1
 tests.bugs.core_2930_test::test_1
 tests.bugs.core_2932_test::test_1
@@ -502,6 +504,7 @@ tests.bugs.core_4345_test::test_1
 tests.bugs.core_4350_test::test_2
 tests.bugs.core_4351_test::test_1
 tests.bugs.core_4354_test::test_1
+tests.bugs.core_4360_test::test_1
 tests.bugs.core_4366_test::test_1
 tests.bugs.core_4369_test::test_2
 tests.bugs.core_4381_test::test_1
@@ -547,6 +550,7 @@ tests.bugs.core_4693_test::test_1
 tests.bugs.core_4694_test::test_1
 tests.bugs.core_4719_test::test_1
 tests.bugs.core_4729_test::test_1
+tests.bugs.core_4738_test::test_1
 tests.bugs.core_4747_test::test_1
 tests.bugs.core_4748_test::test_1
 tests.bugs.core_4752_test::test_1
@@ -574,6 +578,7 @@ tests.bugs.core_4909_test::test_1
 tests.bugs.core_4923_test::test_1
 tests.bugs.core_4928_test::test_1
 tests.bugs.core_4929_test::test_1
+tests.bugs.core_4934_test::test_1
 tests.bugs.core_4940_test::test_1
 tests.bugs.core_4943_test::test_1
 tests.bugs.core_4947_test::test_1
@@ -850,6 +855,7 @@ tests.bugs.gh_7715_test::test_1
 tests.bugs.gh_7729_test::test_1
 tests.bugs.gh_7730_test::test_1
 tests.bugs.gh_7744_test::test_1
+tests.bugs.gh_7748_test::test_1
 tests.bugs.gh_7759_test::test_1
 tests.bugs.gh_7767_test::test_1
 tests.bugs.gh_7795_test::test_1
