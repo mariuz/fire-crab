@@ -97,6 +97,7 @@ pub mod catalog_rows;
 pub mod catalog_runtime;
 pub mod coll;
 pub mod icucoll;
+pub mod narrow;
 pub mod data;
 pub mod ddl;
 pub mod decfloat;

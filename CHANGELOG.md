@@ -110,7 +110,8 @@ v0.5.96 (2026-12-31) quoted names of any characters, a transaction starts withou
 v0.5.97 (2026-12-31) functions that read tables called from any statement, SELECT reports its row count,
 v0.5.98 (2026-12-31) selectable procedures as tables, views over them, IN and BETWEEN of variables by index,
 v0.5.99 (2027-01-01) parameters and variables of domains compiled and checked, private members of packages, nested procedures read as rows, events and context of DDL triggers, totals of expressions read a row at a time,
-v0.5.100 (2027-01-01) arguments by name, selects and computed columns of any shape, faster DDL. The full per-increment record is the git
+v0.5.100 (2027-01-01) arguments by name, selects and computed columns of any shape, faster DDL,
+v0.5.101 (2027-01-01) the national collations. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -218,6 +219,23 @@ The upstream suite: 1271 of 2893.
 - Over the 300 generated FULL joins, 186 explained trees are the engine's
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
+
+## 2027-01-01 — the national collations (`ods`, `dsql`, `exe`, `wire`)
+
+- **Converted**: every collation of the single-byte character sets (`DE_DE`, `PXW_CSY`, `WIN_CZ_CI_AI`,
+  `DB_FRA850`, `PDOX_CYRL` ..): 86 tables of weights taken from the engine's own sources by
+  `qa/narrow-tables.py`, where `PXW_INTL` alone was known. They order, group, compare, fold case, match LIKE,
+  CONTAINING and STARTING WITH, and key an index, in tables, domains, views and stored code.
+- **Converted**: `CREATE COLLATION` over them, with CASE / ACCENT INSENSITIVE, NO PAD and their specific
+  attributes; `FROM EXTERNAL ('..')`; no FROM at all; the ICU collation every such set has
+  (`WIN1251_UNICODE`).
+- **Converted**: a folding collation's key says less than its comparison: under `DE_DE` without case and accents
+  'ß' and 'ss' are one value to DISTINCT, to a sort and to a unique index, and are not equal.
+- **Fixed**: TRIM under a folding collation takes what it finds by that collation (`TRIM('a' FROM 'AbA')`).
+- **Fixed**: LIST over a NONE or OCTETS column joined its bytes as UTF-8 text: OCTET_LENGTH, HASH and the
+  client saw two bytes for each above 127.
+- **Faster**: comparing a collated column builds no key per row.
+- Gate: `narrow` (every collation, 211 strings each; the engine checks and reads the indexes made here).
 
 ## v0.5.100 — 2027-01-01
 

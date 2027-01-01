@@ -1,0 +1,16 @@
+create table t (id int, n varchar(8) character set none, o varchar(8) character set octets, w varchar(8) character set win1250);
+insert into t values (1, x'E1', x'E1', _win1250 x'E1');
+insert into t values (2, x'62', x'62', 'b');
+commit;
+select list(n) from t;
+select list(o) from t;
+select list(w) from t;
+select hash(list(n)) from t;
+select hash(list(o)) from t;
+select hash(list(w)) from t;
+select octet_length(list(n)), octet_length(list(o)), octet_length(list(w)) from t;
+select octet_length(list(distinct n)), octet_length(list(distinct o)), octet_length(list(distinct w)) from t;
+select octet_length(list(cast(w as varchar(8) character set octets))) from t;
+select hash(n), hash(o), hash(w) from t;
+select list(n, x'FF'), list(o, x'FF') from t;
+select hash(x'E12C62'), hash(_utf8 x'C3A12C62') from rdb$database;

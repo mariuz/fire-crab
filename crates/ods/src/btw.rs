@@ -61,9 +61,8 @@ pub const IDX_STRING: u16 = 1;
 pub const IDX_OFFSET_INTL: u16 = 0x7FFF + 64;
 
 /// The CHARACTER SET of an INTL itype whose key this crate can build:
-/// the DEFAULT (binary) collation of a TABLED single-byte set. A real
-/// collation (PXW_INTL and kin) has its own weight tables and answers
-/// None - fail-closed, exactly as the allowlists always were.
+/// the DEFAULT (binary) collation of a TABLED single-byte set. Any other
+/// has its own weights ([intl_icu_ttype]).
 pub fn intl_binary_charset(itype: u16) -> Option<u8> {
     if itype < IDX_OFFSET_INTL {
         return None;
@@ -77,8 +76,9 @@ pub fn intl_binary_charset(itype: u16) -> Option<u8> {
     }
 }
 
-/// The ttype of an INTL itype whose collation is an ICU one known here:
-/// a built-in `UNICODE` family member, or one the database declares
+/// The ttype of an INTL itype whose collation is one with a rule here
+/// ([crate::coll::icu_strength_of_ttype]): a built-in one, or one the
+/// database declares
 /// ([crate::coll::set_user_collations]).
 pub fn intl_icu_ttype(itype: u16) -> Option<u16> {
     let ttype = itype.checked_sub(IDX_OFFSET_INTL)?;
@@ -264,8 +264,12 @@ fn int64_key(raw: i64, scale: i16) -> Option<Vec<u8>> {
 /// every key's do, and an empty value is one 00.
 fn icu_index_key(ttype: u16, value: &Value, unique: bool) -> Option<Vec<u8>> {
     let Value::Text(s) = value else { return None };
-    let rule = if unique { ttype } else { crate::coll::sort_ttype(ttype) };
+    let rule = if unique { crate::coll::distinct_ttype(ttype) } else { crate::coll::sort_ttype(ttype) };
     let rule = crate::coll::icu_strength_of_ttype(rule)?;
+    // a character the collation's set has not has no key in it
+    if rule.narrow().is_some_and(|n| n.bytes(s).is_none()) {
+        return None;
+    }
     // no text at all has no key (`stringToKey` answers 0 before it asks
     // ICU, whose own key of it is the bare level separators)
     let nothing = if rule.pads() { s.trim_end_matches(' ').is_empty() } else { s.is_empty() };
@@ -372,22 +376,6 @@ pub fn index_key(itype: u16, value: &Value, scale: i8, charset: u8) -> Option<Ve
             let Value::Text(s) = value else { return None };
             let trimmed = s.as_bytes().trim_ascii_end_matches();
             Some(if trimmed.is_empty() { vec![0] } else { trimmed.to_vec() })
-        }
-        // a REAL collation's itype: the collation driver's SORT key -
-        // primary weights, then secondaries, then the special trailer
-        // (ods::coll, converted from the engine's lc_narrow driver;
-        // PXW_INTL is the one driven). Trailing blanks are stripped by
-        // the driver's pad option; the empty value keys [00] like its
-        // binary siblings. Proven the differential way: the ENGINE's
-        // own index scan finds the rows fire-crab keys.
-        it if it == IDX_OFFSET_INTL + crate::coll::TTYPE_PXW_INTL => {
-            let Value::Text(s) = value else { return None };
-            let bytes = match crate::intl::encode_text(crate::intl::CS_WIN1252, s) {
-                Ok(Some(v)) => v,
-                _ => return None,
-            };
-            let key = crate::coll::pxw_intl_key(&bytes, false);
-            Some(if key.is_empty() { vec![0] } else { key })
         }
         // an INTL itype with the DEFAULT (binary) collation: the
         // codepage's bytes, trailing 0x20 stripped, empty keyed [00] -

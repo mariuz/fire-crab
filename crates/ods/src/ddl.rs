@@ -10571,13 +10571,11 @@ pub fn index_itype(d: &Descriptor) -> Option<u16> {
         // the engine's PRIMARY KEY refuses 'abc' beside 'AbC' (23000)
         // and an FK child 'KEY' finds its parent 'Key'; the byte index
         // here stored both and refused the child. Refused, not guessed.
-        // ...but for the ICU collations, whose keys are ICU's here too.
+        // ...but for the ones with a rule here, whose keys are the
+        // engine's.
         dtype::TEXT | dtype::VARYING if crate::intl::collation_id(d.sub_type) != 0 => {
             let itype = btw::IDX_OFFSET_INTL.checked_add(u16::try_from(d.sub_type).ok()?)?;
-            // ...and PXW_INTL, whose key is built too ([btw::index_key])
-            if itype != btw::IDX_OFFSET_INTL + crate::coll::TTYPE_PXW_INTL {
-                btw::intl_icu_ttype(itype)?;
-            }
+            btw::intl_icu_ttype(itype)?;
             itype
         }
         // the TEXT key type is the column's SET (DFW_assign_index_type,
@@ -14802,18 +14800,42 @@ fn user_collations_read(file: &crate::Image, page_size: usize) -> Vec<crate::col
     ) else {
         return out;
     };
+    let base_f = fid("RDB$BASE_COLLATION_NAME");
     walk_rows(file, page_size, rel, descs, |v| {
-        let (Some(Value::Text(name)), Some(Value::Int(id)), Some(Value::Int(attributes)), Some(Value::Blob(r, n))) =
-            (v.get(n_f), v.get(id_f), v.get(at_f), v.get(sp_f))
+        let (Some(Value::Text(name)), Some(Value::Int(id)), Some(Value::Int(attributes)), Some(Value::Int(charset))) =
+            (v.get(n_f), v.get(id_f), v.get(at_f), v.get(cs_f))
         else {
             return;
         };
-        if !int_eq(v.get(cs_f), i64::from(crate::intl::CS_UTF8)) || !(5..=126).contains(id) {
+        let specific = match v.get(sp_f) {
+            Some(Value::Blob(r, n)) => crate::format::read_blob_content(file, page_size, *r, *n).and_then(|b| String::from_utf8(b).ok()),
+            _ => None,
+        };
+        let Ok(set) = u8::try_from(*charset) else { return };
+        let ttype = (*id as u16) << 8 | u16::from(set);
+        let rules = if set != crate::intl::CS_UTF8 {
+            // (without a base: installed under its own name)
+            let base = match base_f.and_then(|f| v.get(f)) {
+                Some(Value::Text(base)) => base,
+                _ => name,
+            };
+            if crate::narrow::built_in(ttype).is_some() {
+                return;
+            }
+            if crate::narrow::valid(base.trim_end(), 0, "").is_none() {
+                if let Some((rule, sort)) = crate::icucoll::user_rules(*attributes, specific.as_deref()) {
+                    out.push(crate::coll::UserCollation { name: name.trim_end().to_string(), ttype, rule, sort });
+                }
+                return;
+            }
+            let n = crate::narrow::number(base.trim_end(), set, *attributes, specific.as_deref().unwrap_or(""));
+            n.map(crate::coll::Strength::of_narrow).map(|s| (s, s.by_key()))
+        } else if (5..=126).contains(id) {
+            crate::icucoll::user_rules(*attributes, specific.as_deref())
+        } else {
             return;
-        }
-        let specific = crate::format::read_blob_content(file, page_size, *r, *n).and_then(|b| String::from_utf8(b).ok());
-        if let Some((rule, sort)) = crate::icucoll::user_rules(*attributes, specific.as_deref()) {
-            let ttype = (*id as u16) << 8 | u16::from(crate::intl::CS_UTF8);
+        };
+        if let Some((rule, sort)) = rules {
             out.push(crate::coll::UserCollation { name: name.trim_end().to_string(), ttype, rule, sort });
         }
     });
@@ -17015,26 +17037,14 @@ fn collation_exists(file: &crate::Image, page_size: usize, name: &str) -> bool {
     found
 }
 
-/// The base collation's SPECIFIC_ATTRIBUTES for a charset: outer None = the
-/// base is not defined for this charset; inner None = it has no specific
-/// attributes (a non-ICU base). A user collation copies the base's string
-/// (the ICU/collation version), which is what the engine stores.
-fn collation_base_spec(
-    file: &crate::Image,
-    page_size: usize,
-    charset_id: i64,
-    base: &str,
-) -> Option<Option<Vec<u8>>> {
-    collation_base(file, page_size, charset_id, base).map(|(spec, _)| spec)
-}
-
-/// The base collation's (SPECIFIC_ATTRIBUTES, COLLATION_ATTRIBUTES).
+/// The base collation's (SPECIFIC_ATTRIBUTES, COLLATION_ATTRIBUTES, and the
+/// name of the one IT is made from, its own where it is made from none).
 fn collation_base(
     file: &crate::Image,
     page_size: usize,
     charset_id: i64,
     base: &str,
-) -> Option<(Option<Vec<u8>>, i64)> {
+) -> Option<(Option<Vec<u8>>, i64, String)> {
     let rel = crate::resolve_relation(file, page_size, "RDB$COLLATIONS")?;
     let fmts = system_relation_formats(file, page_size, "RDB$COLLATIONS")?;
     let (_, descs) = fmts.iter().max_by_key(|(n, _)| *n)?;
@@ -17042,7 +17052,8 @@ fn collation_base(
     let csf = sys_fid(file, page_size, "RDB$COLLATIONS", "RDB$CHARACTER_SET_ID").ok()?;
     let spf = sys_fid(file, page_size, "RDB$COLLATIONS", "RDB$SPECIFIC_ATTRIBUTES").ok()?;
     let af = sys_fid(file, page_size, "RDB$COLLATIONS", "RDB$COLLATION_ATTRIBUTES").ok()?;
-    let mut out: Option<(Option<Vec<u8>>, i64)> = None;
+    let bf = sys_fid(file, page_size, "RDB$COLLATIONS", "RDB$BASE_COLLATION_NAME").ok()?;
+    let mut out: Option<(Option<Vec<u8>>, i64, String)> = None;
     walk_rows_named(file, page_size, rel, descs, nf, base, |v| {
         if text_eq(v.get(nf), base) && int_eq(v.get(csf), charset_id) {
             let spec = match v.get(spf) {
@@ -17053,7 +17064,11 @@ fn collation_base(
                 Some(Value::Int(a)) => *a,
                 _ => 1,
             };
-            out = Some((spec, attrs));
+            let root = match v.get(bf) {
+                Some(Value::Text(t)) => t.trim_end(),
+                _ => base,
+            };
+            out = Some((spec, attrs, root.to_string()));
         }
     });
     out
@@ -17155,10 +17170,10 @@ fn escape_attribute(t: &str) -> String {
 ///   1, ICU-VERSION and COLL-VERSION may only repeat the base's (`70.1`
 ///   fails: no such ICU); any other key passes (the engine's count check
 ///   is commented out);
-/// - over a narrow base with attributes (ES_ES): only DISABLE-COMPRESSIONS
-///   and SPECIALS-FIRST, each 0 or 1 (lc_narrow.cpp; `'FOO=1'` fails);
-/// - over a base with none (PXW_CSY, WIN1252): every string fails.
-fn merge_specific_attributes(base: Option<&[u8]>, user: &str) -> Result<Vec<u8>, String> {
+/// - over a narrow base (ES_ES, PXW_CSY) what [crate::narrow::valid] takes,
+///   which the caller asks with the other attributes;
+/// - over any other (WIN1252): every string fails.
+fn merge_specific_attributes(base: Option<&[u8]>, narrow: bool, user: &str) -> Result<Vec<u8>, String> {
     let invalid = || "Invalid collation attributes".to_string();
     let base_s = base.map(|b| String::from_utf8_lossy(b).into_owned());
     let user = parse_specific_attributes(user).ok_or_else(invalid)?;
@@ -17170,7 +17185,8 @@ fn merge_specific_attributes(base: Option<&[u8]>, user: &str) -> Result<Vec<u8>,
             }
         }
         None if user.is_empty() => return Ok(Vec::new()),
-        None => return Err(invalid()),
+        None if !narrow => return Err(invalid()),
+        None => {}
     }
     let icu = map.contains_key("ICU-VERSION");
     let bit = |v: &str| v == "0" || v == "1";
@@ -17183,7 +17199,7 @@ fn merge_specific_attributes(base: Option<&[u8]>, user: &str) -> Result<Vec<u8>,
                 _ => true,
             }
         } else {
-            matches!(k.as_str(), "DISABLE-COMPRESSIONS" | "SPECIALS-FIRST") && bit(&v)
+            narrow
         };
         if !ok {
             return Err(invalid());
@@ -17209,13 +17225,13 @@ pub fn restored_collation_attributes(
     base: &str,
     stored: &[u8],
 ) -> Option<Vec<u8>> {
-    let (base_spec, _) = collation_base(file, page_size, charset_id, base)?;
+    let (base_spec, ..) = collation_base(file, page_size, charset_id, base)?;
     let own: Vec<String> = parse_specific_attributes(std::str::from_utf8(stored).ok()?)?
         .into_iter()
         .filter(|(k, _)| k != "ICU-VERSION" && k != "COLL-VERSION")
         .map(|(k, v)| format!("{}={}", escape_attribute(&k), escape_attribute(&v)))
         .collect();
-    merge_specific_attributes(base_spec.as_deref(), &own.join(";")).ok()
+    merge_specific_attributes(base_spec.as_deref(), crate::narrow::valid(base, 0, "").is_some(), &own.join(";")).ok()
 }
 
 /// The next user-collation id for a charset: the highest free id counting
@@ -17244,6 +17260,16 @@ fn next_collation_id(file: &crate::Image, page_size: usize, charset_id: i64) -> 
     (0..=126).rev().find(|id| !used.contains(id)).unwrap_or(126)
 }
 
+/// What a new collation is made from: another one by its name, or what the
+/// character set has installed (`FROM EXTERNAL ('..')`, or no FROM at all:
+/// then it has to be installed under the new name).
+#[derive(Clone, Copy)]
+pub enum CollationBase<'a> {
+    From(&'a str),
+    Installed(&'a str),
+    Own,
+}
+
 /// `CREATE COLLATION <name> FOR <charset> FROM <base> [attrs]`: the
 /// RDB$COLLATIONS row. The SPECIFIC_ATTRIBUTES blob is copied from the base
 /// collation (the ICU version); the id counts down from 126 per charset.
@@ -17254,7 +17280,7 @@ pub fn create_collation(
     page_size: usize,
     name: &str,
     charset_id: i64,
-    base: &str,
+    base: CollationBase<'_>,
     pad: Option<bool>,
     case_insensitive: Option<bool>,
     accent_insensitive: Option<bool>,
@@ -17263,11 +17289,32 @@ pub fn create_collation(
     if collation_exists(file, page_size, name) {
         return Err(format!("collation {} already exists", name));
     }
-    let (base_spec, base_attr) = collation_base(file, page_size, charset_id, base)
-        .ok_or_else(|| format!("base collation {} not found", base))?;
+    let (base_spec, base_attr, root) = match base {
+        CollationBase::From(base) => collation_base(file, page_size, charset_id, base)
+            .ok_or_else(|| format!("base collation {} not found", base))?,
+        // one the character set has installed, taken without any attribute
+        CollationBase::Installed(_) | CollationBase::Own => {
+            let base = if let CollationBase::Installed(b) = base { b } else { name };
+            let of_set = |c: &&crate::catalog_remaining::SysCollation| {
+                i64::from(c.cs_id) == charset_id && c.name == base && c.base.is_none()
+            };
+            let all = || crate::catalog_remaining::SYS_COLLATIONS.iter();
+            // every set of its own alphabet has one more, by ICU
+            let set = all().find(|c| i64::from(c.cs_id) == charset_id && c.coll_id == 0).map_or("", |c| c.name);
+            let by_icu = base.strip_suffix("_UNICODE") == Some(set) && charset_id > 4;
+            let Some(c) = (if by_icu { all().find(|c| c.name == "UNICODE") } else { all().find(of_set) }) else {
+                return Err(format!("collation not installed\t{base}"));
+            };
+            let icu = c.specific.map(|s| s.to_string().into_bytes()).filter(|_| by_icu || charset_id == i64::from(crate::intl::CS_UTF8));
+            (icu, 0, base.to_string())
+        }
+    };
+    let own = matches!(base, CollationBase::Own);
+    let base = root.as_str();
+    let narrow = crate::narrow::valid(base, 0, "").is_some();
     // CASE / ACCENT INSENSITIVE need an ICU base (one with specific
-    // attributes); ACCENT INSENSITIVE needs CASE INSENSITIVE too.
-    if (case_insensitive == Some(true) || accent_insensitive == Some(true)) && base_spec.is_none() {
+    // attributes) or a narrow one
+    if (case_insensitive == Some(true) || accent_insensitive == Some(true)) && base_spec.is_none() && !narrow {
         return Err("Invalid collation attributes".into());
     }
     // THE BASE'S ATTRIBUTES, the clauses applied over them (measured:
@@ -17279,15 +17326,20 @@ pub fn create_collation(
         None => base_attr & bit,
     };
     let attr = pick(pad, 1) | pick(case_insensitive, 2) | pick(accent_insensitive, 4);
-    if attr & 6 == 4 {
+    // (ACCENT INSENSITIVE alone is a narrow collation's only)
+    if attr & 6 == 4 && !narrow {
         return Err("Invalid collation attributes".into());
     }
     let base_spec = match specific {
-        Some(user) => Some(merge_specific_attributes(base_spec.as_deref(), user)?).filter(|b| !b.is_empty()),
+        Some(user) => Some(merge_specific_attributes(base_spec.as_deref(), narrow, user)?).filter(|b| !b.is_empty()),
         None => base_spec,
     };
+    let text = base_spec.as_deref().map(String::from_utf8_lossy).unwrap_or_default();
+    if crate::narrow::valid(base, attr, &text) == Some(false) {
+        return Err("Invalid collation attributes".into());
+    }
     let cid = next_collation_id(file, page_size, charset_id);
-    store_collation(file, page_size, name, charset_id, cid, attr, Some(base), base_spec.as_deref())?;
+    store_collation(file, page_size, name, charset_id, cid, attr, Some(base).filter(|_| !own), base_spec.as_deref())?;
     advance_oldest_transactions(file, page_size)
 }
 

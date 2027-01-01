@@ -9352,11 +9352,7 @@ struct AnyProbe {
 /// Two texts under a collation this build keys; None for any other (the
 /// set's own order, UCS_BASIC's code points).
 fn collated_cmp(a: &str, b: &str, ttype: u16) -> Option<std::cmp::Ordering> {
-    use fire_crab_ods::{coll, intl};
-    if ttype == coll::TTYPE_PXW_INTL {
-        let bytes = |t: &str| intl::encode_text(intl::CS_WIN1252, t).ok().flatten();
-        return Some(coll::pxw_intl_compare(&bytes(a)?, &bytes(b)?));
-    }
+    use fire_crab_ods::coll;
     let strength = coll::icu_strength_of_ttype(ttype)?;
     Some(coll::icu_cmp(a, b, strength))
 }

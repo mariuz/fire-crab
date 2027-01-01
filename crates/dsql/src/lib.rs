@@ -850,7 +850,7 @@ const CHARSET_BPC: &[(u16, u16)] = &[
 ];
 
 thread_local! {
-    /// The attachment's user collations over UTF8: name and text type
+    /// The attachment's user collations: name and text type
     static USER_COLLATIONS: std::cell::RefCell<Vec<(String, u16)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -864,7 +864,7 @@ pub fn set_user_collations(list: Vec<(String, u16)>) {
 /// A collation's id within its character set: UTF8's five (measured on
 /// 2196: UTF8 0, UCS_BASIC 1, UNICODE 2, UNICODE_CI 3, UNICODE_CI_AI 4),
 /// and for every set its own default - the set's name or alias, id 0.
-/// Anything else (the other sets' named collations) is unprobed.
+/// A single-byte set's others are the engine's list's.
 fn collation_id(cs: u16, name: &str) -> Option<u16> {
     if cs == 4 {
         let id = match name {
@@ -873,16 +873,16 @@ fn collation_id(cs: u16, name: &str) -> Option<u16> {
             "UNICODE" => 2,
             "UNICODE_CI" => 3,
             "UNICODE_CI_AI" => 4,
-            _ => return USER_COLLATIONS.with(|u| u.borrow().iter().find(|(n, _)| n == name).map(|(_, t)| t >> 8)),
+            _ => return USER_COLLATIONS.with(|u| u.borrow().iter().find(|(n, t)| n == name && t & 0xFF == 4).map(|(_, t)| t >> 8)),
         };
         return Some(id);
     }
-    if cs == 53 && name == "PXW_INTL" {
-        return Some(1);
-    }
     match charset_by_name(name) {
         Some((id, _)) if id == cs => Some(0),
-        _ => None,
+        _ => match fire_crab_ods::coll::narrow_id(u8::try_from(cs).ok()?, name) {
+            Some(id) => Some(id.into()),
+            None => USER_COLLATIONS.with(|u| u.borrow().iter().find(|(n, t)| n == name && t & 0xFF == cs).map(|(_, t)| t >> 8)),
+        },
     }
 }
 

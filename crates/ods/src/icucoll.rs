@@ -128,7 +128,28 @@ impl Strength {
     /// Case counts too: `a` < `A` < `á` < `Á` (UNICODE, and the order
     /// every one of the three SORTS by).
     pub const Tertiary: Strength = Strength(2);
+
+    /// What a narrow collation sorts by.
+    pub fn by_key(self) -> Strength {
+        Strength(self.0 | BY_KEY)
+    }
+
+    /// The narrow collation this is, where it is one ([crate::narrow]).
+    pub fn narrow(self) -> Option<&'static crate::narrow::Narrow> {
+        (self.0 & NARROW != 0).then(|| crate::narrow::rule(self.0 & !(NARROW | BY_KEY)))
+    }
+
+    pub fn of_narrow(number: u16) -> Strength {
+        Strength(number | NARROW)
+    }
 }
+
+/// Marks the number of a narrow collation.
+const NARROW: u16 = 0x4000;
+
+/// Marks a narrow collation's SORT form: two strings of one key are one
+/// string ([crate::narrow::Narrow::compare_key]).
+const BY_KEY: u16 = 0x2000;
 
 /// ICU's locale name in BCP 47's spelling.
 fn locale_of(name: &str) -> Option<icu_locale_core::Locale> {
@@ -315,12 +336,12 @@ impl Strength {
     /// equal values are the ones whose keys begin with [Self::base_key],
     /// where there is one.
     pub fn sorts_as_it_compares(self) -> bool {
-        !self.folds()
+        self.narrow().is_some() || !self.folds()
     }
 
     /// `NUMERIC-SORT=1`.
     pub fn numeric(self) -> bool {
-        self.0 > 2 && RULES[self.0 as usize].get().is_some_and(|r| r.shape.numeric)
+        self.0 > 2 && self.narrow().is_none() && RULES[self.0 as usize].get().is_some_and(|r| r.shape.numeric)
     }
 
     /// The primary level of a value's key and the 01 after it, which every
@@ -328,6 +349,9 @@ impl Strength {
     /// `None` for a value of no primary weight, and for a rule that folds
     /// the text itself before it is keyed.
     pub fn base_key(self, text: &str) -> Option<Vec<u8>> {
+        if self.narrow().is_some() {
+            return None;
+        }
         if self == Strength::Primary || self == Strength::Secondary {
             // (no table is needed to know the shape of these two)
         } else if RULES[self.0 as usize].get().is_none_or(|r| r.shape.numeric) {
@@ -344,6 +368,9 @@ impl Strength {
     /// whatever the rule folds. Only for plain ASCII under the root's own
     /// order: a locale contracts (`ch`), NUMERIC-SORT weighs a number whole.
     pub fn prefix_key(self, text: &str) -> Option<Vec<u8>> {
+        if let Some(n) = self.narrow() {
+            return Some(n.key(&n.bytes(text)?, true)).filter(|k| !k.is_empty());
+        }
         if !text.bytes().all(|b| (b' '..0x7F).contains(&b)) {
             return None;
         }
@@ -392,6 +419,9 @@ impl Strength {
     /// Does it call strings equal that are not the same string - by case,
     /// or by case and accent?
     pub fn folds(self) -> bool {
+        if let Some(n) = self.narrow() {
+            return n.folds();
+        }
         match self {
             Strength::Primary | Strength::Secondary => true,
             Strength::Tertiary => false,
@@ -400,23 +430,50 @@ impl Strength {
     }
 
     pub fn ignores_accents(self) -> bool {
-        self == Strength::Primary || (self.0 > 2 && self.rule().shape.ai)
+        match self.narrow() {
+            Some(n) => n.ignores_accents(),
+            None => self == Strength::Primary || (self.0 > 2 && self.rule().shape.ai),
+        }
     }
 
     /// `texttype_pad_option`
     pub fn pads(self) -> bool {
-        self.0 < 3 || self.rule().shape.pad
+        self.0 < 3 || self.narrow().map_or_else(|| self.rule().shape.pad, |n| n.pads())
     }
 
     /// The bytes the engine's index holds for the value, its closing 00
     /// included. They compare as the collation does.
     pub fn key(self, text: &str) -> Vec<u8> {
+        if let Some(n) = self.narrow() {
+            let bytes = n.bytes(text).unwrap_or_else(|| text.as_bytes().to_vec());
+            let mut key = if self.0 & BY_KEY != 0 { n.key(&bytes, false) } else { n.compare_key(&bytes) };
+            // (as ICU's end: a key is then no text with blanks to lose)
+            key.push(0);
+            return key;
+        }
         let rule = self.rule();
         rule.sort_key(&rule.given(text))
     }
 
     pub fn compare(self, a: &str, b: &str) -> core::cmp::Ordering {
+        if let Some(n) = self.narrow() {
+            return match (n.bytes(a), n.bytes(b)) {
+                (Some(a), Some(b)) if self.0 & BY_KEY != 0 => n.key(&a, false).cmp(&n.key(&b, false)),
+                (Some(a), Some(b)) => n.compare(&a, &b),
+                _ => a.cmp(b),
+            };
+        }
         self.rule().compare(a, b)
+    }
+}
+
+impl Strength {
+    /// `UPPER` and `LOWER` under the collation.
+    pub fn cased(self, text: &str, upper: bool) -> String {
+        match self.narrow() {
+            Some(n) => n.cased(text, upper),
+            None => crate::intl::simple_case(text, upper),
+        }
     }
 }
 

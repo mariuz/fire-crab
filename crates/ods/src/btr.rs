@@ -557,7 +557,7 @@ pub fn jump_interval(key_length: u16) -> u16 {
 /// eight. `segs` is (itype, field length in bytes) per segment, the
 /// length without a VARCHAR's two count bytes; it only matters for the
 /// string types. An ICU collation's keys are longer than the field
-/// (`INTL_key_length`); PXW_INTL's growth is not modelled.
+/// (`INTL_key_length`).
 pub fn build_key_length(segs: &[(u16, u16)], descending: bool) -> u16 {
     let prefix = descending as u32;
     let seg = |itype: u16, field: u16| -> u32 {
@@ -569,6 +569,10 @@ pub fn build_key_length(segs: &[(u16, u16)], descending: bool) -> u16 {
             9 => 1,       // boolean
             10 => 17,     // DECFLOAT
             13 => 19,     // INT128
+            it if crate::btw::intl_icu_ttype(it).and_then(crate::coll::icu_strength_of_ttype).is_some_and(|s| s.narrow().is_some()) => {
+                let rule = crate::btw::intl_icu_ttype(it).and_then(crate::coll::icu_strength_of_ttype).and_then(|s| s.narrow());
+                rule.map_or(field as u32, |n| n.key_length(field as u32)).min(MAX_KEY)
+            }
             // an ICU collation's: six bytes a character (`unicodeKeyLength`)
             it if crate::btw::intl_icu_ttype(it).is_some() => (field as u32 / 4 * 6).min(MAX_KEY).max(field as u32),
             _ => field as u32,

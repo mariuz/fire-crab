@@ -190,8 +190,7 @@ qa/upstream-refusals.py DIR` lists each test's first refusal by its shape.
       one map entry and one link per row now. Left: a row is an `Arc<Vec<Value>>` of its own and a binding a
       `Vec` of frames (malloc and free are a fifth); text and compound keys have no index path
 - [ ] LEFT OF A RESTORE OVER THE NETWORK (3 of the upstream suite's 64 old backups refuse, 9 differ in
-      dependency rows): an index over an expression with a subquery (core_1006, core_6440); indexes of the
-      narrow-character collations but PXW_INTL (WIN_PTBR and the like: core_6116); rows for
+      dependency rows): an index over an expression with a subquery (core_1006, core_6440); rows for
       a collation named only in BLR (core_0883), and rows for computed columns that the engine leaves out
       by the order it scans the tables in (ours are extra)
 - [ ] A restore's pages stay in memory until its commit, and then as the cache: 2.1 GB for a 2 GB file (it was 4
@@ -443,7 +442,9 @@ qa/upstream-refusals.py DIR` lists each test's first refusal by its shape.
       ''), 0 FROM (SELECT S FROM U)`: a bare 42000 here (2026-12-27).
 - [ ] SPEED: a comparison over an ICU collation builds a key per row (1.7x the engine, 2026-12-27): compare
       without one.
-- [ ] User collations over the narrow sets (`FROM ES_ES ..`): the catalog only; a column refuses.
+- [ ] Left by the national collations (v0.5.101): MULTI-LEVEL=1 with CASE INSENSITIVE (stored, a column of it
+      refuses: its sort key says more than its equality); SIMILAR TO under one that folds; a DISTINCT whose
+      WHERE reads another column (which spelling survives).
 - [ ] `INSERT INTO t SELECT ..` shapes refused (17): WITH / WITH RECURSIVE before the SELECT, a selectable
       procedure source and an unknown table's -204 answer since 2026-12-17 (`qa/serve-real-insertsrc.sh`);
       re-measure what is left. `SELECT 'point' msg, p.* FROM proc` (9) answers since 2026-12-17, and a
@@ -518,9 +519,7 @@ qa/upstream-refusals.py DIR` lists each test's first refusal by its shape.
       Refused still: POSITION, EXISTS over two blobs of different collations,
       a scalar subquery that answers a blob and IN over blobs as select items,
       HAVING on one, a trigger or CHECK comparing one, and COUNT(DISTINCT blob).
-- [ ] COLLATE: only the UTF8 collations are known, so `WIN_CZ` and the other
-      sets' own are refused; a blob column takes none (it was dropped silently
-      until 2026-12-19). A catalog lookup and the tables are needed.
+- [ ] COLLATE: a blob column of a narrow set takes none (it was dropped silently until 2026-12-19).
 - [ ] `GENERATE_SERIES` (served since 2026-12-19; views and routines since 2026-12-20): an explicit
       cursor over it, arguments from another stream or from `NEW` / `OLD` in a stored object, a UNION
       in a view over it, and the "At procedure" line of a zero step under `SELECT * FROM` a procedure.
