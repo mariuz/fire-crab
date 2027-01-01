@@ -189675,11 +189675,12 @@ mod tests {
         assert_eq!((cols[1].field_type, cols[1].length), (8, 4));
         assert_eq!(cols[2].computed.as_ref().unwrap().precision, Some(18));
         // GENERATED ALWAYS AS is the same catalog (probed); COMPUTED
-        // may also skip BY. A computed column may reference a column
-        // declared AFTER it (two-phase inference)
-        let cols = cols_of("CREATE TABLE TJ (C GENERATED ALWAYS AS (A+1), A INTEGER)");
-        assert_eq!(cols[0].computed.as_ref().unwrap().source, "(A+1)");
-        assert_eq!(cols[0].field_type, 16);
+        // may also skip BY. A column declared AFTER it is unknown to it
+        // (-206, measured on 2182)
+        let cols = cols_of("CREATE TABLE TJ (A INTEGER, C GENERATED ALWAYS AS (A+1))");
+        assert_eq!(cols[1].computed.as_ref().unwrap().source, "(A+1)");
+        assert_eq!(cols[1].field_type, 16);
+        assert!(plan_create_table("CREATE TABLE TJ (C GENERATED ALWAYS AS (A+1), A INTEGER)", None).is_none());
         assert!(cols_of("CREATE TABLE TK (A INTEGER, C COMPUTED (A))")[1].computed.is_some());
         // * or / with an INT64-ranked operand promotes to INT128 - the
         // engine's dtype-driven rule (probed: type 26, len 16, p38);
