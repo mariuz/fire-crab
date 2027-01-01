@@ -1,0 +1,18 @@
+create table w (id int, lvl int, pid int, n varchar(5)); insert into w values (1,3,null,'a'); insert into w values (2,4,1,'b'); insert into w values (3,9,2,'c'); create sequence g1;
+commit;
+create view v2 as with recursive r as (select id, pid, cast(n as varchar(30)) p from w where pid is null union all select w.id, w.pid, r.p||w.n from w join r on w.pid = r.id) select r.*, char_length(p) l from r;
+create view v3 (a, b) as select +id, (select max(lvl) from w x where x.id < w.id) from w;
+create view v4 as select id, row_number() over (order by lvl desc) rn, sum(lvl) over () s, lag(n) over (order by id) q from w;
+create view v5 as select a.id, b.id bid, count(*) over (partition by a.pid) c from w a left join w b on b.pid = a.id;
+create view v6 as select cast(avg(lvl) as decimal(9,2)) a, max(n) l, stddev_pop(lvl) d from w;
+create view v7 as select decode(id, 1, 'one', 2, 'two') d, iif(lvl > 3, n, null) i, nullif(id, 2) nn, extract(year from date '2020-01-01') y from w;
+create view v8 as select current_user u, current_role r, gen_id(g1, 0) g, id from w;
+create view v10 as select first 2 skip 1 id, n from w order by lvl desc;
+create view v11 as select distinct n, id*1.25 m from w where exists (select 1 from w z where z.pid = w.id);
+create view v12 as select id from w group by id having count(*) filter (where lvl > 2) > 0;
+create view v16 as select id, (select first 1 n from w q order by q.lvl desc) l, n collate unicode_ci c from w;
+create view v17 as select id from w order by lvl rows 2;
+create view v18 as select id from w fetch first row only;
+commit;
+select * from v2; select * from v3; select * from v4; select * from v5; select * from v6; select * from v7; select id from v8; select * from v10; select * from v11; select * from v12;select * from v16;select * from v17;select * from v18;
+select v.rdb$relation_name n, v.rdb$view_blr from rdb$relations v where v.rdb$view_blr is not null and rdb$system_flag = 0 order by 1;

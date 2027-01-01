@@ -87,7 +87,9 @@
 //! branch under a cast wrapper refuses: its descriptor lives in the
 //! catalog, and this compiler never guesses one.
 
+mod describe;
 mod trees;
+pub use describe::{describe_select, SelectItem};
 use trees::{recursive_members, RecMember, Tree};
 mod names;
 use fire_crab_ods::decfloat::literal_is_decimal;
@@ -454,7 +456,7 @@ enum Val {
     /// integer literal - blr_long holds 32 bits; wider refuses
     Int(i32),
     /// decimal literal as (raw, scale): 12.50 is (1250, -2)
-    Dec(i32, i8),
+    Dec(i64, i8),
     Str(String),
     Add(Box<Val>, Box<Val>),
     Sub(Box<Val>, Box<Val>),
@@ -4811,7 +4813,7 @@ impl<'a> P<'a> {
                 Ok(v) => Val::Int(v),
                 Err(_) => Val::Int64(*n),
             },
-            Tok::Dec(r, s) => Val::Dec(i32::try_from(*r).ok()?, *s),
+            Tok::Dec(r, s) => Val::Dec(*r, *s),
             Tok::Double(text) => Val::DoubleLit(text.clone()),
             // (an INT128's highest number and one more has the sign before it)
             Tok::Int128(text, s) => Val::Int128Lit(text.clone(), *s),
@@ -6048,7 +6050,16 @@ impl<'a> P<'a> {
             blr::AGG_MAX | blr::AGG_MIN => branch_dsc_to_dsc(self.union_branch_dsc(arg.as_ref()?)?),
             blr::AGG_TOTAL => match self.union_branch_dsc(arg.as_ref()?)? {
                 BranchDsc::Exact(blr::SHORT | blr::LONG, sc) => Some(Dsc::Num(blr::INT64, sc)),
-                BranchDsc::Exact(blr::INT64, sc) => Some(Dsc::Num(26, sc)),
+                BranchDsc::Exact(blr::INT64 | 26, sc) => Some(Dsc::Num(26, sc)),
+                BranchDsc::Approx(_) => Some(Dsc::Double),
+                BranchDsc::DecFloat(_) => Some(Dsc::Dec128),
+                _ => None,
+            },
+            blr::AGG_AVERAGE => match self.union_branch_dsc(arg.as_ref()?)? {
+                BranchDsc::Exact(26, sc) => Some(Dsc::Num(26, sc)),
+                BranchDsc::Exact(_, sc) => Some(Dsc::Num(blr::INT64, sc)),
+                BranchDsc::Approx(_) => Some(Dsc::Double),
+                k @ BranchDsc::DecFloat(_) => branch_dsc_to_dsc(k),
                 _ => None,
             },
             _ => None,
@@ -6205,15 +6216,15 @@ impl<'a> P<'a> {
                 let refs: Vec<&Val> = results.iter().collect();
                 dsc_to_branch(self.unify_branches_typed(&refs, Self::union_branch_dsc)?)
             }
-            // EXTRACT is SMALLINT except SECOND / MILLISECOND (5 / 8),
-            // whose scaled laws are unprobed in unions and refuse (W22) -
-            // and TIMEZONE_NAME (12), which is VARCHAR(32) ASCII (probed
+            // EXTRACT is SMALLINT except SECOND / MILLISECOND (5 / 8), which
+            // are INTEGERs of scale -4 and -1, and TIMEZONE_NAME (12), which is VARCHAR(32) ASCII (probed
             // off the view column, slice 60; unifies by the text law)
             Val::Extract(12, _) => Some(BranchDsc::Text { varying: true, chars: 32, cs: 2 }),
             Val::Extract(part, _) if *part != 5 && *part != 8 => {
                 Some(BranchDsc::Exact(blr::SHORT, 0))
             }
-            Val::Extract(..) => None,
+            Val::Extract(5, _) => Some(BranchDsc::Exact(blr::LONG, -4)),
+            Val::Extract(..) => Some(BranchDsc::Exact(blr::LONG, -1)),
             Val::CurrentDate => Some(BranchDsc::Date),
             // CURRENT_TIME / CURRENT_TIMESTAMP carry the zone (X13, X14)
             Val::CurrentTime => Some(BranchDsc::TimeTz),
@@ -6265,7 +6276,7 @@ impl<'a> P<'a> {
                     _ => self.branch_dsc(v),
                 }
             }
-            other => self.branch_dsc(other),
+            other => self.branch_dsc(other).or_else(|| self.function_dsc(other)),
         }
     }
 
@@ -6362,7 +6373,8 @@ impl<'a> P<'a> {
                 dsc_to_branch(self.unify_case(&refs)?)
             }
             Val::Upper(..) | Val::Lower(..) | Val::Concat(..) => self.union_branch_dsc(v),
-            other => self.branch_dsc(other),
+            Val::Extract(..) => self.union_branch_dsc(v),
+            other => self.branch_dsc(other).or_else(|| self.function_dsc(other)),
         }
     }
 
@@ -8185,9 +8197,16 @@ fn emit_val_node(out: &mut Vec<u8>, v: &Val) {
         }
         Val::Dec(raw, scale) => {
             out.push(blr::LITERAL);
-            out.push(blr::LONG);
-            out.push(*scale as u8);
-            out.extend_from_slice(&raw.to_le_bytes());
+            match i32::try_from(*raw) {
+                Ok(raw) => {
+                    out.extend_from_slice(&[blr::LONG, *scale as u8]);
+                    out.extend_from_slice(&raw.to_le_bytes());
+                }
+                Err(_) => {
+                    out.extend_from_slice(&[blr::INT64, *scale as u8]);
+                    out.extend_from_slice(&raw.to_le_bytes());
+                }
+            }
         }
         Val::Str(s) => {
             out.push(blr::LITERAL);
@@ -9215,19 +9234,10 @@ pub fn view_stream_columns(sql: &str, ncols: usize) -> Option<Vec<Option<(u8, St
     Some(fs.col_vals.iter().map(of).collect())
 }
 
-/// A view's SELECT as a body's FOR SELECT reads it, its streams from
-/// context 1.
-fn view_statement(sql: &str, ncols: usize) -> Option<ForSel> {
-    // a FOR takes an INTO: one throw-away local per column
-    // (the INTO leaves no trace in the rse or the map)
-    let targets: Vec<String> = (0..ncols).map(|i| format!("FC_VIEW_COLUMN_{}", i)).collect();
-    if ncols == 0 {
-        return None;
-    }
-    let text = format!("{} INTO {} DO EXIT;", sql.trim().trim_end_matches(';'), targets.join(", "));
-    let toks = lex(&text)?;
-    let mut p = P {
-        t: &toks,
+/// A parser at the start of a select of its own, its streams from context 1.
+fn view_parser<'a>(toks: &'a [Tok], more: &'a [RecMember]) -> P<'a> {
+    P {
+        t: toks,
         i: 0,
         streams: Vec::new(),
         base: 1,
@@ -9245,7 +9255,7 @@ fn view_statement(sql: &str, ncols: usize) -> Option<ForSel> {
         cursor_src: None,
         cursor_columns: Vec::new(),
             item_names: Vec::new(),
-            more: &recursive_members(&toks),
+            more: more,
             itself: None,
             open_ctes: Vec::new(),
             fid_types: Default::default(),
@@ -9284,7 +9294,22 @@ fn view_statement(sql: &str, ncols: usize) -> Option<ForSel> {
         sub_debug: Vec::new(),
         sub_procs: Vec::new(),
         sub_funcs: Vec::new(),
-    };
+    }
+}
+
+/// A view's SELECT as a body's FOR SELECT reads it, its streams from
+/// context 1.
+fn view_statement(sql: &str, ncols: usize) -> Option<ForSel> {
+    // a FOR takes an INTO: one throw-away local per column
+    // (the INTO leaves no trace in the rse or the map)
+    let targets: Vec<String> = (0..ncols).map(|i| format!("FC_VIEW_COLUMN_{}", i)).collect();
+    if ncols == 0 {
+        return None;
+    }
+    let text = format!("{} INTO {} DO EXIT;", sql.trim().trim_end_matches(';'), targets.join(", "));
+    let toks = lex(&text)?;
+    let more = recursive_members(&toks);
+    let mut p = view_parser(&toks, &more);
     if p.kw("WITH") {
         let _ = p.kw("RECURSIVE");
         p.parse_cte()?;
@@ -15169,11 +15194,15 @@ impl<'a> P<'a> {
                 return None;
             }
             self.i += 1;
-            let Some(Tok::Int(n)) = self.t.get(self.i) else {
-                return None;
+            // (`FETCH FIRST ROW ONLY` is one row)
+            let n = match self.t.get(self.i) {
+                Some(Tok::Int(n)) => {
+                    self.i += 1;
+                    i32::try_from(*n).ok()?
+                }
+                _ => 1,
             };
-            *first = Some(Val::Int(i32::try_from(*n).ok()?));
-            self.i += 1;
+            *first = Some(Val::Int(n));
             if !(matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "ROW" || w == "ROWS"))
             {
                 return None;
@@ -15277,6 +15306,10 @@ impl<'a> P<'a> {
             MapEntry::Agg(verb, arg) => Some(of(self.agg_dsc(*verb, arg)?)),
             MapEntry::Fn(name, _) if matches!(name.as_str(), "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE") => {
                 Some(of(Dsc::Num(blr::INT64, 0)))
+            }
+            MapEntry::Fn(name, _) if matches!(name.as_str(), "PERCENT_RANK" | "CUME_DIST") => Some(of(Dsc::Double)),
+            MapEntry::Fn(name, args) if matches!(name.as_str(), "LAG" | "LEAD" | "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE") => {
+                self.typed_value(args.first()?, one, depth + 1)
             }
             _ => None,
         };
@@ -16071,7 +16104,12 @@ impl<'a> P<'a> {
                 }
                 item_names.extend(names.into_iter().map(Some));
             } else {
-                let bare = match &self.t[item_start..expr_end] {
+                // (a unary plus is nothing to the engine)
+                let mut written = &self.t[item_start..expr_end];
+                while let [Tok::Plus, rest @ ..] = written {
+                    written = rest;
+                }
+                let bare = match written {
                     [Tok::Ident(n)] => Some(n.clone()),
                     [Tok::Ident(_), Tok::Dot, Tok::Ident(n)] => Some(n.clone()),
                     _ => None,
@@ -17363,9 +17401,7 @@ impl<'a> P<'a> {
                 }
             }
         }
-        if branch {
-            self.item_names = item_names.clone();
-        }
+        self.item_names = item_names.clone();
         if let Some(cn) = &cursor_src {
             // (a derived table: every column named, no two alike)
             for (k, n) in item_names.iter().enumerate() {
@@ -19134,11 +19170,10 @@ impl<'a> P<'a> {
                 return None;
             }
             self.i += 1;
-            let Some(Tok::Int(n)) = self.t.get(self.i) else {
-                return None;
-            };
-            i32::try_from(*n).ok()?;
-            self.i += 1;
+            if let Some(Tok::Int(n)) = self.t.get(self.i) {
+                i32::try_from(*n).ok()?;
+                self.i += 1;
+            }
             if !(matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "ROW" || w == "ROWS"))
             {
                 return None;
@@ -21001,7 +21036,7 @@ fn compile_computed_in(sql: &str, table: &str) -> Option<Vec<u8>> {
             package: None,
             pkg_members: Vec::new(),
             pkg_procedures: Vec::new(),
-            plain_funcs: Vec::new(),
+            plain_funcs: TRIG_FUNCS.with(|f| f.borrow().clone()),
             saw_user_fn: false,
             saw_hypo_agg: false,
             saw_percentile: false,

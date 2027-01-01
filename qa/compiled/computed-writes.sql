@@ -1,0 +1,12 @@
+create table t (s computed by ('x'), a int, p computed by (a+1), b int, q computed by (a+b+p), r computed by (q||s), c varchar(5));
+insert into t (a,b) values (1,2); commit; select * from t;
+update t set b = 5 where q > 0; update t set b = 6 where r = '97x'; select * from t;
+create table w (id int, lvl int); insert into w values (1,3); commit;
+create table c8 (id int, s computed by (coalesce((select sum(lvl) from w where w.id = c8.id), 0)));
+commit; insert into c8(id) values (1); insert into c8(id) values (2); commit;
+update c8 set id = 7 where s = 0; select * from c8; delete from c8 where s = 0; select * from c8;
+update c8 set id = s where id = 1; select id from c8; insert into w select id, s from c8; select * from w;
+create view vt as select a, b, q from t; commit;
+update vt set b = 9 where q > 1; select * from vt; delete from t where nope = q;
+set count on; update t set b = 3 where q > 0; insert into w select b, q from t; delete from w where exists (select 1 from c8 where c8.s = w.id);
+set count off; select * from w; update t set c = 'abcdefgh' where q > 0; update t set b = (select id from w) where q > 0; update t set b = 10/0 where q > 0;

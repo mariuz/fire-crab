@@ -36368,6 +36368,29 @@ fn computed_col_finish(
     col
 }
 
+/// The engine's error for a computed column's expression that reads no such
+/// column, placed in the statement as sent; the column itself is its -203.
+fn computed_source_error(sql: &str, src: &str, name: &str, from: &str, db: &Option<Database>) -> Option<EvalErr> {
+    if find_word(&mask_literals(&src.to_ascii_uppercase()), "WITH", 0).is_some() {
+        return None; // (its names are its own)
+    }
+    let at = sql.find(src)?;
+    // the expression where it stands, all before it blank but a SELECT
+    let probe = format!("SELECT{}{} FROM {}", blanked(sql.get("SELECT".len()..at)?), src, from);
+    let e = match plan_query(&probe, db).0 {
+        Plan::RefusedEval(e) => e,
+        Plan::Refused => diagnose_refusal(&probe, db)?,
+        _ => return None,
+    };
+    if !matches!(e, EvalErr::ColumnUnknown { .. }) {
+        return None;
+    }
+    if matches!(&e, EvalErr::ColumnUnknown { name: n, .. } if *n == format!("\"{}\"", name)) {
+        return Some(dsql_status(-203, 335544682, Vec::new()));
+    }
+    Some(e)
+}
+
 /// CREATE TABLE whose computed columns the planner's own typing
 /// ([computed_kind], the exact-integer ranks) does not reach - a DECFLOAT
 /// operand, a function (`SQRT`, `BLOB_APPEND`), a CASE of texts. The engine
@@ -36482,25 +36505,31 @@ fn plan_create_table_late(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec
         if cols.iter().any(|c| c.name == name) || at > cols.len() {
             return None;
         }
+        // (the columns declared before it are all it may read)
+        let before = match at {
+            0 => "NULL AS \" \"".to_string(),
+            _ => nulls[..at].join(", "),
+        };
         // the derived table carries the new table's name, so a subquery
         // correlated to it (`WHERE D.PID = TMAIN.ID`) resolves
         let probe = format!(
             "SELECT {} FROM (SELECT {} FROM RDB$DATABASE) \"{}\"",
             src,
-            nulls.join(", "),
+            before,
             table_name.replace('"', "\"\"")
         );
-        let mut params = Vec::new();
-        let Some(p) = plan_query_inner(&probe, db, &mut params) else { tr(&format!("{} not described: {}", name, probe)); return None };
-        if !params.is_empty() || matches!(p, Plan::Refused | Plan::RefusedEval(_)) {
-            tr(&format!("{} refused: {}", name, probe));
+        let Some(pc) = describe_one(&probe, db) else {
+            let from = format!("(SELECT {} FROM RDB$DATABASE) \"{}\"", before, table_name.replace('"', "\"\""));
+            if let Some(e) = computed_source_error(sql, &src, &name, &from, db) {
+                let object = format!("\"PUBLIC\".\"{}\"", table_name.trim_end());
+                return Some((Plan::RefusedEval(EvalErr::DdlFailed { verb: 336397286, object, inner: Box::new(e) }), Vec::new()));
+            }
+            tr(&format!("{} not described: {}", name, probe));
             return None;
-        }
-        let out = output_cols_of(&p);
-        let [pc] = out.as_slice() else { tr(&format!("{}: {} output columns", name, out.len())); return None };
-        let (mut col, typed_decl) = computed_col_type(pc, &name, declared, dflt, &tr)?;
+        };
+        let (mut col, typed_decl) = computed_col_type(&pc, &name, declared, dflt, &tr)?;
         // the columns typed so far, for a CASE / IIF over them to unify
-        let typed_cat: Vec<(String, Option<fire_crab_dsql::TypeSpec>)> = typed
+        let typed_cat: Vec<(String, Option<fire_crab_dsql::TypeSpec>)> = typed[..at]
             .iter()
             .map(|c| {
                 let desc = match c.domain.as_deref() {
@@ -36510,16 +36539,23 @@ fn plan_create_table_late(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec
                 (c.name.clone(), desc.as_ref().and_then(dsql_type_spec_of_desc))
             })
             .collect();
-        fire_crab_dsql::set_catalog_typed(vec![(table_name.clone(), typed_cat)]);
+        // (with the tables its subqueries read: a bare name is the new
+        // table's only where theirs have none of it)
+        let mut known = dsql_catalog_for(db, &probe);
+        known.retain(|(t, _)| *t != table_name);
+        known.push((table_name.clone(), typed_cat));
+        fire_crab_dsql::set_catalog_typed(known);
+        fire_crab_dsql::set_trigger_functions(plain_function_arities(db));
         let blr = with_routine_default_cs(|| fire_crab_dsql::compile_computed_over(&format!("COMPUTED BY {}", src), &table_name));
+        fire_crab_dsql::set_trigger_functions(Vec::new());
         fire_crab_dsql::set_catalog(Vec::new());
         let Some(blr) = blr else {
             tr(&format!("{}: dsql does not compile {} over {} {:?}", name, src, table_name, typed.iter().map(|c| (c.name.clone(), c.dtype)).collect::<Vec<_>>()));
             return None;
         };
         let Some(ty) = coldef_type_sql(&col) else { tr(&format!("{}: its type is not spelled", name)); return None };
-        nulls.push(format!("CAST(NULL AS {}) AS \"{}\"", ty, name.replace('"', "\"\"")));
-        typed.push(col.clone());
+        nulls.insert(at, format!("CAST(NULL AS {}) AS \"{}\"", ty, name.replace('"', "\"\"")));
+        typed.insert(at, col.clone());
         let col = computed_col_finish(col, typed_decl, src, blr);
         cols.insert(at, col);
     }
@@ -36973,7 +37009,7 @@ fn plan_create_table(sql: &str, db: Option<&Database>) -> Option<(Plan, Vec<Desc
         // domain (unresolved here), no other computed column, no NUMERIC
         // scale/sub_type
         let field_rank = |name: &str| {
-            let c = cols.iter().find(|c| c.name == name)?;
+            let c = cols[..*idx].iter().find(|c| c.name == name)?;
             if c.domain.is_some() || c.computed.is_some() || c.scale != 0 || c.sub_type != 0 {
                 return None;
             }
@@ -36990,7 +37026,7 @@ fn plan_create_table(sql: &str, db: Option<&Database>) -> Option<(Plan, Vec<Desc
         // the exact-integer inference first; beyond it, the wider rules
         // the employee sample needs ([infer_computed_wide]: text
         // concatenation, DOUBLE arithmetic, a timestamp difference)
-        let kind_of = |name: &str| cols.iter().find(|c| c.name == name).map(|c| computed_kind_of(c, db));
+        let kind_of = |name: &str| cols[..*idx].iter().find(|c| c.name == name).map(|c| computed_kind_of(c, db));
         let wide = match infer_computed_type(&expr, &field_rank) {
             Some((field_type, dt, length, precision)) => WideTy {
                 field_type,
@@ -37008,7 +37044,7 @@ fn plan_create_table(sql: &str, db: Option<&Database>) -> Option<(Plan, Vec<Desc
                     // exact arithmetic with a scale in it
                     let ty_of = |name: &str| -> Option<(u8, i8, i16)> {
                         use fire_crab_ods::format::dtype;
-                        let c = cols.iter().find(|c| c.name == name)?;
+                        let c = cols[..*idx].iter().find(|c| c.name == name)?;
                         if c.computed.is_some() {
                             return None;
                         }
@@ -37043,12 +37079,24 @@ fn plan_create_table(sql: &str, db: Option<&Database>) -> Option<(Plan, Vec<Desc
                 }
             },
         };
+        // (a text over columns whose set is the database's is typed with it
+        // where the columns are: [plan_create_table_late])
+        if matches!(wide.dtype, dtype::TEXT | dtype::VARYING)
+            && wide.charset_id.unwrap_or(0) == 0
+            && db.is_some_and(|d| db_default_cs(d) != 0)
+        {
+            return None;
+        }
         let c = &mut cols[*idx];
         c.field_type = wide.field_type;
         c.dtype = wide.dtype;
         c.length = wide.length;
         c.scale = wide.scale;
-        c.sub_type = wide.sub_type;
+        // (a text's ttype is its set)
+        c.sub_type = match wide.dtype {
+            dtype::TEXT | dtype::VARYING if wide.sub_type == 0 => i16::from(wide.charset_id.unwrap_or(0)),
+            _ => wide.sub_type,
+        };
         c.char_len = wide.char_len;
         c.charset_id = wide.charset_id;
         c.computed = Some(fire_crab_ods::ddl::ComputedCol {
@@ -39864,6 +39912,12 @@ fn plan_create_checked_view(sql: &str, body: &str, written: &str, db: &Option<Da
 }
 
 fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
+    plan_create_view_as(sql, db, false).or_else(|| plan_create_view_as(sql, db, true))
+}
+
+/// (`by_compiler`: a SELECT the planner has no reading of, its columns as the
+/// compiler describes them - [describe_compiled])
+fn plan_create_view_as(sql: &str, db: &Option<Database>, by_compiler: bool) -> Option<(Plan, Vec<Descriptor>)> {
     let s = sql.trim().trim_end_matches(';').trim();
     let up = s.to_ascii_uppercase();
     let masked = mask_literals(&up);
@@ -39889,6 +39943,9 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
     let select = s[as_at + "AS".len()..].trim();
     let sel_up = mask_literals(&select.to_ascii_uppercase());
     if let (body, true) = strip_check_option(select) {
+        if by_compiler {
+            return None;
+        }
         let end = s.len() - select.len() + body.len();
         return plan_create_checked_view(&s[..end], body, select, db);
     }
@@ -39910,27 +39967,35 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
     let planned = by_position.as_deref().unwrap_or(select);
     let spelled = rewrite_alt_literals(planned, None);
     let planned = spelled.as_deref().unwrap_or(planned);
-    STORED_CAST_CS.with(|c| c.set(db.as_ref().map(db_default_cs)));
-    let (plan, _) = plan_source_calling(planned, db, &mut params);
-    STORED_CAST_CS.with(|c| c.set(None));
     let _funcs = ViewFuncs::set(db);
-    let plan = match plan {
-        Some(plan) if !matches!(plan, Plan::Refused) => Some(plan),
-        plan => plan_procedures_select(&strip_public_qualifiers(planned), db).map(|p| p.0).or(plan),
+    let out_cols = if by_compiler {
+        STORED_CAST_CS.with(|c| c.set(db.as_ref().map(db_default_cs)));
+        let described = with_routine_default_cs(|| describe_compiled(&strip_public_qualifiers(planned), db));
+        STORED_CAST_CS.with(|c| c.set(None));
+        described?.0
+    } else {
+        STORED_CAST_CS.with(|c| c.set(db.as_ref().map(db_default_cs)));
+        let (plan, _) = plan_source_calling(planned, db, &mut params);
+        STORED_CAST_CS.with(|c| c.set(None));
+        let plan = match plan {
+            Some(plan) if !matches!(plan, Plan::Refused) => Some(plan),
+            plan => plan_procedures_select(&strip_public_qualifiers(planned), db).map(|p| p.0).or(plan),
+        };
+        let Some(plan) = plan else {
+            tr("the SELECT's plan");
+            return None;
+        };
+        if !params.is_empty() {
+            tr("a parameter");
+            return None;
+        }
+        let out_cols = output_cols_of(&plan);
+        if out_cols.is_empty() {
+            tr(&format!("no output columns of {}", plan_kind(&plan)));
+            return None;
+        }
+        out_cols
     };
-    let Some(plan) = plan else {
-        tr("the SELECT's plan");
-        return None;
-    };
-    if !params.is_empty() {
-        tr("a parameter");
-        return None;
-    }
-    let out_cols = output_cols_of(&plan);
-    if out_cols.is_empty() {
-        tr(&format!("no output columns of {}", plan_kind(&plan)));
-        return None;
-    }
     // THE COLUMN NAMES ARE CHECKED WHEN THE VIEW IS WRITTEN, with a -607
     // (measured on 2182, `qa/serve-real-dmlcheck.sh`): a column list of
     // the wrong length is "number of columns does not match select list"
@@ -39966,6 +40031,13 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
                 }
             }
         }
+    }
+    if by_compiler {
+        let (plan, params) = plan_create_procedure_view(&name, &cols, select, &out_cols, db, dbr, &tr)?;
+        let Plan::CreateView { blr, fields, .. } = &plan else { return None };
+        let (image, ps) = (dbr.bytes(), dbr.page_size);
+        let known = |b: &[u8]| fire_crab_ods::ddl::blr_names_resolve(&image, ps, b, "", None, true).is_ok();
+        return (known(blr) && fields.iter().filter_map(|f| f.computed_blr.as_ref()).all(|b| known(b))).then_some((plan, params));
     }
     if let Some((branches, _)) = split_union(select) {
         // (a branch is cast to the column's type, so the compiler has to know
@@ -43701,7 +43773,7 @@ fn plan_alter_table_mixed(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec
             .filter(|(p, _)| !(names_added && matches!(p, Plan::RefusedEval(_) | Plan::Refused | Plan::DdlRefusedAtExec(_))));
         let plan = match planned {
             Some((Plan::AlterTableAdd { col, .. }, _)) if names_added && col.computed.is_some() => {
-                Plan::AlterTableLate { sql: one }
+                Plan::AlterTableLate { sql: one.clone() }
             }
             Some((p, _)) => p,
             None if names_added => {
@@ -43715,7 +43787,7 @@ fn plan_alter_table_mixed(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec
                     cons.push(Plan::AlterTableLate { sql: one });
                     continue;
                 }
-                Plan::AlterTableLate { sql: one }
+                Plan::AlterTableLate { sql: one.clone() }
             }
             None => return None,
         };
@@ -43744,6 +43816,8 @@ fn plan_alter_table_mixed(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec
                 cons.push(plan)
             }
             Plan::AlterTableAdd { ref col, .. } if col.computed.is_none() => cols.push(plan),
+            // (typed again when it runs, over what the clauses before it left)
+            Plan::AlterTableAdd { .. } => cols.push(Plan::AlterTableLate { sql: one }),
             Plan::AlterTableDrop { ref column, .. } => {
                 dropped.push(column.trim().to_ascii_uppercase());
                 cols.push(plan)
@@ -43861,18 +43935,20 @@ fn plan_add_computed_inferred(
 /// Measured on 2182: `ADD OCCURRED INT COMPUTED BY (CASE WHEN TMS <
 /// CURRENT_TIMESTAMP THEN 1 ELSE 0 END)` (core_4937).
 fn plan_add_computed_described(
+    sql: &str,
     table: &str,
     cname: String,
     src: String,
     declared: Option<fire_crab_ods::ddl::ColumnDef>,
     db: &Option<Database>,
 ) -> Option<(Plan, Vec<Descriptor>)> {
-    plan_add_computed_described_as(table, cname, src, declared, db, false)
+    plan_add_computed_described_as(sql, table, cname, src, declared, db, false)
 }
 
 /// [plan_add_computed_described], or (`existing`) the retyping of a computed
 /// column the table already has ([plan_alter_column_computed]).
 fn plan_add_computed_described_as(
+    sql: &str,
     table: &str,
     cname: String,
     src: String,
@@ -43890,18 +43966,28 @@ fn plan_add_computed_described_as(
         }
     };
     let probe = format!("SELECT {} FROM \"{}\"", src, table.replace('"', "\"\""));
-    let mut params = Vec::new();
-    let Some(p) = plan_query_inner(&probe, db, &mut params) else { tr(&format!("{} not described: {}", cname, probe)); return None };
-    if !params.is_empty() || matches!(p, Plan::Refused | Plan::RefusedEval(_)) {
-        tr(&format!("{} refused: {}", cname, probe));
+    let Some(pc) = describe_one(&probe, db) else {
+        if let Some(e) = computed_source_error(sql, &src, &cname, &format!("\"{}\"", table.replace('"', "\"\"")), db) {
+            return Some((Plan::RefusedEval(alter_table_failed(table, e)), Vec::new()));
+        }
+        tr(&format!("{} not described: {}", cname, probe));
         return None;
+    };
+    let mut dflt = db_default_charset(&d.bytes(), d.page_size);
+    // (an ALTER's text with no set of its own keeps the column's)
+    if existing {
+        let id = d.columns(table).iter().find(|c| c.name == cname).map(|c| c.field_id as usize);
+        let was = d.relation_meta(table).and_then(|m| m.formats.last()?.1.get(id?).cloned());
+        if let Some(was) = was.filter(|w| matches!(w.dtype, dtype::TEXT | dtype::VARYING)) {
+            dflt = was.sub_type as u8;
+            tr(&format!("{cname} was {was:?}"));
+        }
     }
-    let out = output_cols_of(&p);
-    let [pc] = out.as_slice() else { return None };
-    let dflt = db_default_charset(&d.bytes(), d.page_size);
-    let (col, typed_decl) = computed_col_type(pc, &cname, declared, dflt, &tr)?;
+    let (col, typed_decl) = computed_col_type(&pc, &cname, declared, dflt, &tr)?;
     fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, &probe));
+    fire_crab_dsql::set_trigger_functions(plain_function_arities(db));
     let blr = with_routine_default_cs(|| fire_crab_dsql::compile_computed_over(&format!("COMPUTED BY {}", src), table));
+    fire_crab_dsql::set_trigger_functions(Vec::new());
     fire_crab_dsql::set_catalog(Vec::new());
     let Some(blr) = blr else { tr(&format!("{}: dsql does not compile {} over {}", cname, src, table)); return None };
     let col = computed_col_finish(col, typed_decl, src, blr);
@@ -44118,7 +44204,7 @@ fn plan_alter_table_add(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<D
                 return Some(p);
             }
         }
-        return plan_add_computed_described(table, cname, src, declared, db);
+        return plan_add_computed_described(sql, table, cname, src, declared, db);
     }
     if let Some(p) = plan_add_column_constrained(&s[..s.len() - tail.len()], table, tail, db) {
         return Some(p);
@@ -44209,8 +44295,16 @@ fn plan_alter_column_computed(sql: &str, db: &Option<Database>) -> Option<(Plan,
             tail = rest.trim();
         }
     }
-    let (column, src) = parse_computed_item(tail)?;
-    let (plan, _) = plan_add_computed_described_as(&table, column.clone(), src, None, db, true)?;
+    let (column, src, declared) = match parse_computed_item(tail) {
+        Some((column, src)) => (column, src, None),
+        // (`<c> TYPE <type> COMPUTED BY ..`)
+        None => {
+            let t = find_word_depth0(&mask_literals(&tail.to_ascii_uppercase()), "TYPE", 1)?;
+            let (col, src) = parse_typed_computed_item(&format!("{}{}", &tail[..t], &tail[t + "TYPE".len()..]))?;
+            (col.name.clone(), src, Some(col))
+        }
+    };
+    let (plan, _) = plan_add_computed_described_as(sql, &table, column.clone(), src, declared, db, true)?;
     let Plan::AlterTableAdd { col, .. } = plan else { return None };
     Some((Plan::AlterColumnType { table, column, col }, Vec::new()))
 }
@@ -45420,6 +45514,10 @@ fn arm_interrupts(s: &TcpStream, dec: &Option<Rc4>, db: Option<&Database>) {
     });
     fire_crab_exe::set_interrupt_poll(Some(poll_interrupts));
     fire_crab_exe::set_request_instant(now_date_time);
+    fire_crab_exe::set_session_names(|role| match role {
+        true => current_role(),
+        false => CURRENT_USER_NAME.with(|u| u.borrow().clone()),
+    });
     fire_crab_exe::set_error_identity(exe_identity);
 }
 
@@ -73183,9 +73281,12 @@ fn plan_query(sql: &str, db: &Option<Database>) -> (Plan, Vec<Descriptor>) {
     // client's fields ([deliver_plan_items])
     let mut out = out;
     if outermost && matches!(out.0, Plan::Refused) {
-        if let Some(p) = plan_procedures_select(sql, db) {
+        if let Some(p) = plan_procedures_select(sql, db).or_else(|| plan_compiled_select(sql, db)) {
             out = p;
         }
+    } else if outermost && !matches!(out.0, Plan::RefusedEval(_)) && db.as_ref().is_some_and(|d| reading_draws(d, sql, 0)) {
+        // (what a computed column draws has to be written)
+        out = plan_compiled_select(sql, db).unwrap_or((Plan::Refused, Vec::new()));
     }
     // ...and refused BARE, it is diagnosed for the vector the engine
     // would have raised ([diagnose_refusal])
@@ -73260,6 +73361,212 @@ fn plan_procedures_select(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec
         }
     }
     Some((Plan::Compiled { described: Box::new(plan) }, params))
+}
+
+/// A SELECT no plan here reads, described by the compiler itself
+/// ([fire_crab_dsql::describe_select]) and run compiled, if all of it is.
+fn plan_compiled_select(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
+    db.as_ref()?;
+    let sql = sql.trim().trim_end_matches(';').trim();
+    if !["SELECT", "WITH"].iter().any(|w| find_word(&sql.get(..w.len()).unwrap_or("").to_ascii_uppercase(), w, 0) == Some(0))
+        || mask_literals(sql).contains(['?', ';'])
+    {
+        return None;
+    }
+    // (a name that is nothing's: the compiler takes it for a column)
+    if diagnose_refusal(sql, db).is_some() {
+        return None;
+    }
+    let (cols, types) = describe_compiled(sql, db)?;
+    let draws = reading_draws(db.as_ref()?, sql, 0);
+    let plan = Plan::Compiled { described: Box::new(Plan::ProcRows { cols: cols.clone(), rows: Vec::new(), then: None }) };
+    if !draws && exe_select_ready(&plan, sql, db) {
+        return Some((plan, Vec::new()));
+    }
+    // (what draws from a sequence or calls a stored function runs as a body)
+    let outs: Vec<String> = types.iter().enumerate().map(|(i, d)| format!("FC$O{i} {}", output_type_sql(d))).collect();
+    let into: Vec<String> = (0..types.len()).map(|i| format!(":FC$O{i}")).collect();
+    let block = format!("EXECUTE BLOCK RETURNS ({}) AS BEGIN FOR {sql} INTO {} DO SUSPEND; END", outs.join(", "), into.join(", "));
+    match parse_execute_block_select(&block, db, &mut Vec::new())? {
+        Plan::ExecBlockSelect { source, body_at, out_names, out_descs, in_names, in_descs, blr: Some((blr, _)), .. } => {
+            fire_crab_exe::parse(&blr).ok()?;
+            let blr = Some((blr, DebugMap::default()));
+            Some((Plan::ExecBlockSelect { source, body_at, out_names, out_descs, cols: positional(cols), in_names, in_descs, blr }, Vec::new()))
+        }
+        _ => None,
+    }
+}
+
+/// Does a statement name a table, or a view over one, with a computed column
+/// that draws from a sequence?
+fn reading_draws(db: &Database, sql: &str, depth: usize) -> bool {
+    let drawing = drawing_tables(db);
+    if drawing.is_empty() {
+        return false;
+    }
+    let masked = mask_literals(&sql.to_ascii_uppercase());
+    let quoted = quoted_names(sql);
+    masked
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+        .chain(quoted.iter().map(String::as_str))
+        .any(|w| drawing.contains(w) || depth < 16 && !w.is_empty() && view_names(db).contains(w) && view_of(db, w).is_some_and(|v| reading_draws(db, &v.source, depth + 1)))
+}
+
+/// The tables with such a column.
+fn drawing_tables(db: &Database) -> std::sync::Arc<std::collections::HashSet<String>> {
+    let draws = |source: &str| {
+        let up = mask_literals(&source.to_ascii_uppercase());
+        find_word(&up, "GEN_ID", 0).is_some() || find_word(&up, "NEXT", 0).is_some_and(|k| find_word(&up, "VALUE", k).is_some())
+    };
+    db.meta_memo("drawing", "", || {
+        let mut out = std::collections::HashSet::new();
+        let (Some((fcols, fdescs)), Some((rcols, rdescs))) = (sys_rel(db, "RDB$FIELDS"), sys_rel(db, "RDB$RELATION_FIELDS")) else { return out };
+        let fid = |cols: &[RelationColumn], n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
+        let (Some(name), Some(source), Some(of), Some(table)) =
+            (fid(&fcols, "RDB$FIELD_NAME"), fid(&fcols, "RDB$COMPUTED_SOURCE"), fid(&rcols, "RDB$FIELD_SOURCE"), fid(&rcols, "RDB$RELATION_NAME"))
+        else {
+            return out;
+        };
+        let text = |v: Option<&Value>| match v {
+            Some(Value::Text(t)) => Some(t.trim_end().to_string()),
+            _ => None,
+        };
+        let mut computed: Vec<(String, u16, u64)> = Vec::new();
+        for_each_catalog_record(db, 2, &[(0u8, fdescs)], usize::MAX, |v| {
+            if let (Some(n), Some(Value::Blob(r, b))) = (text(v.get(name)), v.get(source)) {
+                computed.push((n, *r, *b));
+            }
+        });
+        computed.retain(|(_, r, b)| read_source_blob(db, *r, *b).is_some_and(|t| draws(&String::from_utf8_lossy(&t))));
+        if !computed.is_empty() {
+            for_each_catalog_record(db, 5, &[(0u8, rdescs)], usize::MAX, |v| {
+                if let (Some(t), Some(f)) = (text(v.get(table)), text(v.get(of))) {
+                    if computed.iter().any(|c| c.0 == f) {
+                        out.insert(t);
+                    }
+                }
+            });
+        }
+        out
+    })
+}
+
+/// The columns of a SELECT as the compiler describes them, each with its type.
+fn describe_compiled(sql: &str, db: &Option<Database>) -> Option<(Vec<ProjCol>, Vec<Descriptor>)> {
+    let database = db.as_ref()?;
+    let funcs = plain_function_arities(db);
+    fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, sql));
+    fire_crab_dsql::set_trigger_functions(funcs);
+    let items = fire_crab_dsql::describe_select(sql);
+    fire_crab_dsql::set_trigger_functions(Vec::new());
+    fire_crab_dsql::set_catalog(Vec::new());
+    let of_items = items?.into_iter().map(|i| described_column(database, i)).collect::<Option<Vec<_>>>()?;
+    Some(of_items.into_iter().unzip())
+}
+
+/// The one column of a SELECT, whichever of the two describes it.
+fn describe_one(sql: &str, db: &Option<Database>) -> Option<ProjCol> {
+    let mut params = Vec::new();
+    let cols = match plan_query_inner(sql, db, &mut params) {
+        Some(p) if params.is_empty() && !matches!(p, Plan::Refused | Plan::RefusedEval(_)) => output_cols_of(&p),
+        _ => describe_compiled(sql, db)?.0,
+    };
+    let [col] = <[ProjCol; 1]>::try_from(cols).ok()?;
+    Some(col)
+}
+
+/// A column's type as a declaration spells it.
+fn output_type_sql(d: &Descriptor) -> String {
+    if d.dtype != dtype::BLOB {
+        return desc_type_sql_cs(d);
+    }
+    match (d.sub_type, charset_sql_name(d.scale as u8)) {
+        (1, Some(set)) => format!("BLOB SUB_TYPE TEXT CHARACTER SET {set}"),
+        (n, _) => format!("BLOB SUB_TYPE {n}"),
+    }
+}
+
+/// A column as [fire_crab_dsql::describe_select] tells of it.
+fn described_column(db: &Database, item: fire_crab_dsql::SelectItem) -> Option<(ProjCol, Descriptor)> {
+    let stored = |relation: &str, column: &str| {
+        let meta = db.relation_meta(relation)?;
+        let fid = relation_columns(&db.bytes(), db.page_size, relation).iter().find(|c| c.name.trim_end() == column)?.field_id as usize;
+        Some((fid, meta.formats.last()?.1.get(fid)?.clone()))
+    };
+    let (mut sub_type, mut may_be_null) = (0, item.nullable);
+    for (relation, column) in &item.reads {
+        match stored(relation, column) {
+            Some((fid, d)) => {
+                may_be_null |= !not_null_fids(db, relation).contains(&fid);
+                if is_numeric_col(&d) || d.dtype == dtype::INT128 {
+                    sub_type = sub_type.max(d.sub_type);
+                }
+            }
+            None => may_be_null = true,
+        }
+    }
+    let of_source = item.source.as_ref().and_then(|(r, c, _)| stored(r, c)).map(|(_, d)| d);
+    let d = match (of_source, &item.of) {
+        (Some(d), _) => d,
+        (None, Some(t)) => {
+            let mut d = described_type(t)?;
+            if matches!(d.dtype, dtype::SHORT | dtype::LONG | dtype::INT64) {
+                d.sub_type = item.subtype.unwrap_or(sub_type);
+            }
+            d
+        }
+        (None, None) if item.blob.is_some() => {
+            let (sub_type, set) = item.blob?;
+            Descriptor { dtype: dtype::BLOB, scale: set as i8, length: 8, sub_type, flags: 0, offset: 0 }
+        }
+        (None, None) if item.source.is_none() => Descriptor { dtype: dtype::TEXT, scale: 0, length: 1, sub_type: 0, flags: 0, offset: 0 },
+        (None, None) => return None,
+    };
+    let (wire, sql_type, length, scale, sub_type) = wire_for(&d);
+    let (relation, rel_alias) = match item.source {
+        Some((r, _, a)) => (Some(r.rsplit('.').next().unwrap_or(&r).to_string()), a),
+        None => (None, None),
+    };
+    let col = ProjCol {
+        name: item.alias,
+        fname: Some(item.field),
+        relation,
+        rel_alias,
+        field_id: 0,
+        wire,
+        sql_type: if may_be_null { nullable(sql_type) } else { sql_type & !1 },
+        length,
+        oct_length: length,
+        scale,
+        sub_type,
+        expr: None,
+    };
+    Some((col, d))
+}
+
+/// The compiler's type as a stored column's descriptor.
+fn described_type(t: &fire_crab_dsql::TypeSpec) -> Option<Descriptor> {
+    let text = t.charset.unwrap_or(0) as i16;
+    let (dtype, length, sub_type) = match t.blr_type {
+        7 => (dtype::SHORT, 2, 0),
+        8 => (dtype::LONG, 4, 0),
+        16 => (dtype::INT64, 8, 0),
+        26 => (dtype::INT128, 16, 0),
+        10 => (dtype::REAL, 4, 0),
+        27 => (dtype::DOUBLE, 8, 0),
+        12 => (dtype::SQL_DATE, 4, 0),
+        13 => (dtype::SQL_TIME, 4, 0),
+        35 => (dtype::TIMESTAMP, 8, 0),
+        23 => (dtype::BOOLEAN, 1, 0),
+        24 => (dtype::DEC64, 8, 0),
+        25 => (dtype::DEC128, 16, 0),
+        28 => (dtype::SQL_TIME_TZ, 8, 0),
+        29 => (dtype::TIMESTAMP_TZ, 12, 0),
+        14 => (dtype::TEXT, t.length, text),
+        37 => (dtype::VARYING, t.length.checked_add(2)?, text),
+        _ => return None,
+    };
+    Some(Descriptor { dtype, scale: t.scale, length, sub_type, flags: 0, offset: 0 })
 }
 
 /// Each selectable procedure or view of the statement's FROM lists as a derived table
@@ -153736,6 +154043,12 @@ fn body_seen_through(db: &Database, parsed: Result<fire_crab_exe::Request, Strin
             return Err(format!("{} called with another number of arguments", call.name));
         }
     }
+    // (what a computed column it reads draws from a sequence has to be kept)
+    let drawing = drawing_tables(db);
+    if !drawing.is_empty() && fire_crab_exe::reads_one_of(&mut req, &drawing) {
+        req.uses_generators = true;
+        req.only_here = true;
+    }
     Ok(req)
 }
 
@@ -156772,7 +157085,7 @@ fn exe_select(
 ) -> Option<Plan> {
     let counts = fire_crab_ods::relstats::freeze();
     EXE_SELECT_RAISED.with(|r| r.take());
-    let served = exe_select_route(plan, sql, database, args, params);
+    let served = exe_select_route(plan, sql, database, args, params, true);
     if served.is_some() {
         counts.keep();
     }
@@ -156799,19 +157112,27 @@ fn exe_select_rows(sends: Vec<(u8, Vec<Value>)>, width: usize) -> Vec<Vec<Value>
     sends.iter().filter(|s| row(s)).map(|s| of(&s.1)).collect()
 }
 
+/// Is the statement one the route runs, as far as its text and the catalog
+/// tell?
+fn exe_select_ready(plan: &Plan, sql: &str, database: &Option<Database>) -> bool {
+    exe_select_route(plan, sql, database, &[], &[], false).is_some()
+}
+
 fn exe_select_route(
     plan: &Plan,
     sql: &str,
     database: &Option<Database>,
     args: &[WireParam],
     params: &[Descriptor],
+    run: bool,
 ) -> Option<Plan> {
     if std::env::var("FC_EXEC_SELECT").is_ok_and(|v| v == "0") || args.len() != params.len() {
         return None;
     }
     let db = database.as_ref()?;
     let text = sql.trim().trim_end_matches(';').trim();
-    if !text.get(..6)?.eq_ignore_ascii_case("SELECT") || mask_literals(text).contains(';') {
+    let with = matches!(plan, Plan::Compiled { .. }) && text.get(..4)?.eq_ignore_ascii_case("WITH");
+    if !(with || text.get(..6)?.eq_ignore_ascii_case("SELECT")) || mask_literals(text).contains(';') {
         return None;
     }
     // where the BLR path declined, for a sweep run to count
@@ -157332,6 +157653,9 @@ fn exe_select_route(
         Ok(r) => r,
         Err(why) => return decline(&why),
     };
+    if !run {
+        return Some(Plan::Refused);
+    }
     let sends = match fire_crab_exe::with_read_view(db.own_tx(), db.view_snapshot(), || {
         // the executor's AT TIME ZONE reads the session zone from its
         // own thread-local (slice 70) - set on EVERY run, since pooled
@@ -167673,7 +167997,17 @@ fn after_auth(
                                 || planned.as_ref().is_none_or(|(p, _)| matches!(&**p, Plan::Refused | Plan::RefusedEval(EvalErr::Unsupported)))
                                     && reads_a_procedure(db, &up)
                         });
-                    let compiled = match (calls_reader, database.as_ref()) {
+                    // ...and one the planner has no reading of at all, where
+                    // nothing says what is wrong with it
+                    let unread = !calls_reader
+                        && returning.is_none()
+                        && kw != "MERGE"
+                        && planned.as_ref().is_none_or(|(p, _)| matches!(&**p, Plan::Refused | Plan::RefusedEval(EvalErr::Unsupported)))
+                        && PREPARE_REFUSAL.with(|r| r.borrow().is_none())
+                        && diagnose_refusal(&client_sql, &database).is_none();
+                    let unread = unread
+                        || !calls_reader && returning.is_none() && kw != "MERGE" && database.as_ref().is_some_and(|d| reading_draws(d, &client_sql, 0));
+                    let compiled = match (calls_reader || unread, database.as_ref()) {
                         (true, Some(db)) => db.stmts.plan_if(
                             gen,
                             &format!("called:{}", dml_sql),

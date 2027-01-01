@@ -1,0 +1,24 @@
+create sequence gen1; create table w(id int, lvl int); insert into w values (1, 5); insert into w values (1, 7); commit;
+set term ^; create procedure sp1(a int) returns(val int) as begin val = a * 2; suspend; end^ create function ff(a int) returns int as begin return a+1; end^ set term ;^
+commit;
+create table c1 (a integer, g computed by (a + gen_id(gen1, 1)));
+create table c2 (f01 integer, f_calc computed by (f02));
+create table c3 (i decimal(15,2), j computed by (i+999999999999.99));
+create table c4 (i integer, j computed by (+i));
+create table c7 (id int primary key, calc_val computed by ((select val from sp1(c7.id))));
+create table c8 (id int, s computed by (coalesce((select sum(lvl) from w where w.id = c8.id), 0)));
+create table c9 (f1 int, f2 int, cf computed by (f1 || f2));
+alter table c9 alter cf type varchar(30) computed by (f1 || ' - ' || f2 || ' - more');
+alter table c9 add x int, add y int, add z computed by (x+x), drop y, drop z, drop x;
+create table d1 (id int, b1 varchar(10), b2 varchar(10)); alter table d1 add c1 computed by (b1 || b2), add c2 computed by (replace(b1, b2, '1'));
+alter table d1 add c3 computed by (c1 || c2);
+create table d2 (a int, nx computed by (next value for gen1));
+create table d3 (a int, q computed by (ff(a) + 1), e computed by (exists(select * from w where w.id = a)));
+create table d4 (id int, pid int, name varchar(20));
+create table d6 (a int, r computed by ((select first 1 lvl from w where w.id >= a order by lvl desc)), m computed by (a + (select max(lvl) from w)));
+commit;
+insert into c1(a) values (1); insert into c3(i) values (1.5); insert into c4 values (3); insert into c7(id) values (4); insert into c8(id) values (1); insert into c8(id) values (2); insert into c9 values (1, 2); insert into d1(id,b1,b2) values (1,'abc','b'); insert into d2(a) values (1); insert into d3(a) values(1); insert into d3(a) values(5); insert into d4 values (1,null,'r'); insert into d4 values (2,1,'s'); insert into d4 values (3,2,'t'); insert into d5(a) values (2); insert into d6(a) values (1); commit;
+select * from c1; select * from c3; select * from c4; select * from c7; select * from c8; select * from c9; select * from d1; select * from d2; select * from d3; select * from d6;
+select * from c8 where s > 0; select d3.q, c8.s from d3 left join c8 on c8.id = d3.a; update c8 set id = 7 where s = 0; select * from c8; select count(*), sum(s) from c8;
+set list on; set blob all;
+select rf.rdb$relation_name rn, rf.rdb$field_name fn, f.rdb$field_type, f.rdb$field_length, f.rdb$field_scale, f.rdb$field_sub_type, f.rdb$computed_blr from rdb$relation_fields rf join rdb$fields f on f.rdb$field_name=rf.rdb$field_source where rf.rdb$system_flag=0 and f.rdb$computed_blr is not null order by 1,2;

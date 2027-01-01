@@ -518,8 +518,8 @@ pin  "15 TRUNC(DF, 128)" "SELECT TRUNC(DF, 128) FROM T2;" \
 # wider gap than the argument checks (the same on master)
 rec  "15 LPAD in a procedure" "SELECT * FROM PP('ab', 5);" \
      "R|éééab" "Statement failed, SQLSTATE = 42000|Dynamic SQL Error"
-rec  "15 RPAD under GROUP BY ... HAVING" "SELECT RPAD(S, 5, '*') AS X FROM T GROUP BY 1 HAVING RPAD(S, 5, '*') > '';" \
-     "X|abc**|xyz**" "Statement failed, SQLSTATE = 42000|Dynamic SQL Error"
+# promoted 2027-01-01: the compiler describes and runs it
+same "15 RPAD under GROUP BY ... HAVING" "SELECT RPAD(S, 5, '*') AS X FROM T GROUP BY 1 HAVING RPAD(S, 5, '*') > '';"
 # promoted 2026-10-10: a literal on the left of IN (SELECT ..) answers
 # (resolve_subqueries keys a column's probe only - 8051b0a)
 same "15 LPAD in an IN (subquery)" "SELECT 1 FROM T WHERE '**abc' IN (SELECT LPAD(S, 5, '*') FROM T);"

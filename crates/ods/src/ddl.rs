@@ -1169,6 +1169,28 @@ pub fn has_computed_field(descs: &[Descriptor]) -> bool {
     descs.iter().any(|d| d.offset == 0 && d.length != 0)
 }
 
+/// The columns of `table` an expression over it names, its own (context 0) or
+/// through a subquery. None: a BLR this does not read.
+fn own_fields_of_blr(blr: &[u8], table: &str) -> Option<Vec<String>> {
+    let read = crate::blr::decode(blr).ok()?;
+    if !read.nested.is_empty() {
+        return None;
+    }
+    let mut of = std::collections::HashMap::from([(0u8, true)]);
+    let mut names = Vec::new();
+    for e in &read.deps {
+        match e {
+            crate::blr::DepEvent::RelCtx { ctx, name } => {
+                of.insert(*ctx, name.trim_end() == table);
+            }
+            crate::blr::DepEvent::RelId { .. } | crate::blr::DepEvent::Fid { ctx: 0, .. } => return None,
+            crate::blr::DepEvent::Field { ctx, name } if of.get(ctx) == Some(&true) => names.push(name.trim_end().to_string()),
+            _ => {}
+        }
+    }
+    Some(names)
+}
+
 /// Every COMPUTED column of a table, with the field names its stored
 /// expression references: `(column name, Some(referenced names))`, or
 /// `None` names when the BLR is outside the surface
@@ -1236,7 +1258,7 @@ fn computed_dependencies(
         .into_iter()
         .map(|(col, r, n)| {
             let names = crate::format::read_blob_content(file, page_size, r, n)
-                .and_then(|b| crate::expr::field_names_of_blr(&b));
+                .and_then(|b| crate::expr::field_names_of_blr(&b).or_else(|| own_fields_of_blr(&b, table)));
             (col, names)
         })
         .collect()
@@ -1460,13 +1482,6 @@ fn rebuild_runtime_blob(
         let d = descs.get(*id as usize).ok_or("field beyond format")?;
         runtime.push(seg(0, &id.to_le_bytes())); // RSR_field_id
         runtime.push(seg(1, name.as_bytes())); // RSR_field_name
-        // a VIEW's field carries its context and base field - the
-        // relation loader binds fld_source through them
-        // (met.epp RSR_view_context / RSR_base_field)
-        if let Some((ctx, base)) = view_links.iter().find(|(n, ..)| n == name).map(|(_, c, b)| (*c, b)) {
-            runtime.push(seg(2, &(ctx as u16).to_le_bytes())); // RSR_view_context
-            runtime.push(seg(3, base.as_bytes())); // RSR_base_field
-        }
         let qsrc = format!("\"PUBLIC\".\"{}\"", src);
         runtime.push(seg(25, qsrc.as_bytes())); // RSR_field_source
         // an ARRAY column: RSR_dimensions (10) - the count, a u16 the
@@ -1493,8 +1508,19 @@ fn rebuild_runtime_blob(
             let bpc = crate::intl::bytes_per_char(crate::intl::charset_id(d.sub_type)).max(1);
             runtime.push(seg(26, &(cl / bpc as u16).to_le_bytes()));
         }
+        // a VIEW's field carries its context and base field - the
+        // relation loader binds fld_source through them
+        // (met.epp RSR_view_context / RSR_base_field). Its expression is the
+        // base field's then, over another relation: with a segment of it here
+        // the engine compiles it over the VIEW (measured: a column over a
+        // computed column the view has not is 42S22 at every read of it)
+        let link = view_links.iter().find(|(n, ..)| n == name);
+        if let Some((_, ctx, base)) = link {
+            runtime.push(seg(2, &(*ctx as u16).to_le_bytes())); // RSR_view_context
+            runtime.push(seg(3, base.as_bytes())); // RSR_base_field
+        }
         // the computed expression (RSR_computed_blr = 4) before the position
-        if let Some((_, (r, n))) = computed_blobs.iter().find(|(s, _)| s == src) {
+        if let Some((_, (r, n))) = computed_blobs.iter().find(|(s, _)| s == src && link.is_none()) {
             if let Some(blr) = crate::format::read_blob_content(file, page_size, *r, *n) {
                 runtime.push(seg(4, &blr));
             }

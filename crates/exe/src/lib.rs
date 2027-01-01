@@ -196,6 +196,8 @@ mod blr {
     pub const SKIP: u8 = 175;
     pub const END: u8 = 255;
     pub const EOC: u8 = 76;
+    pub const USER_NAME: u8 = 44;
+    pub const CURRENT_ROLE: u8 = 174;
     pub const NULL: u8 = 45;
     pub const STALL: u8 = 155;
     pub const BLOCK: u8 = 129;
@@ -345,6 +347,8 @@ pub enum Expr {
     RowCount,
     /// blr_internal_info 1: CURRENT_CONNECTION ([set_connection])
     Connection,
+    /// blr_user_name, blr_current_role ([set_session_names])
+    SessionName(u8),
     /// a clock keyword: its verb and precision ([clock_value])
     Clock(u8, u8),
     /// blr_internal_info 3, 4, 7: GDSCODE, SQLCODE, SQLSTATE of the error
@@ -2042,6 +2046,7 @@ impl<'a> P<'a> {
                 Expr::Literal(Value::Int(6)) if self.trigger => Ok(Expr::TriggerAction),
                 _ => Err("blr_internal_info other than ROW_COUNT unconverted".into()),
             },
+            verb @ (blr::USER_NAME | blr::CURRENT_ROLE) if SESSION_NAMES.get().is_some() => Ok(Expr::SessionName(verb)),
             blr::BOOL_AS_VALUE => Ok(Expr::BoolAsValue(Box::new(self.boolean()?))),
             blr::CAST => {
                 let slot = self.msg_slot()?;
@@ -5200,8 +5205,10 @@ fn exe_numeric_bin(r1: i128, s1: i8, verb: u8, r2: i128, s2: i8) -> Result<(i128
     Ok(match verb {
         blr::ADD | blr::SUBTRACT => {
             let sr = s1.min(s2);
-            let a = align(r1, (s1 - sr) as u32)?;
-            let b = align(r2, (s2 - sr) as u32)?;
+            // (an operand that does not take the common scale: measured)
+            let term = |r, k| align(r, k).map_err(|_| "numeric value is out of range".to_string());
+            let a = term(r1, (s1 - sr) as u32)?;
+            let b = term(r2, (s2 - sr) as u32)?;
             let r = if verb == blr::ADD { a.checked_add(b) } else { a.checked_sub(b) };
             // (past INT128 itself: Int128::overflow - under
             // isc_arith_except, the narrowing's vector)
@@ -5213,7 +5220,7 @@ fn exe_numeric_bin(r1: i128, s1: i8, verb: u8, r2: i128, s2: i8) -> Result<(i128
                 return Err("integer divide by zero".into());
             }
             let scaled = align(r1, (-2 * s2 as i32) as u32)?;
-            (scaled.checked_div(r2).ok_or(INT128_NARROWED)?, s1 + s2)
+            (scaled.checked_div(r2).ok_or("integer overflow")?, s1 + s2)
         }
         _ => return Err("unexpected arithmetic verb".into()),
     })
@@ -6507,6 +6514,15 @@ struct RequestNeeds {
     masks: std::cell::RefCell<std::collections::HashMap<(u8, String), Option<std::rc::Rc<Vec<bool>>>>>,
 }
 
+thread_local! {
+    /// Every record whole: what a computed column's expression, no part of
+    /// the request's tree, reads through contexts of its own.
+    static WHOLE_NEEDS: std::rc::Rc<RequestNeeds> = std::rc::Rc::new(RequestNeeds {
+        whole: std::sync::Arc::new((0..=u8::MAX).collect()),
+        ..Default::default()
+    });
+}
+
 fn request_needs(body: &Stmt) -> std::rc::Rc<RequestNeeds> {
     let mut w = FieldWalker::default();
     w.stmt(body);
@@ -6625,7 +6641,7 @@ impl FieldWalker {
                 self.expr(b);
             }
             Expr::BoolAsValue(b) => self.boolean(b),
-            Expr::Variable(_) | Expr::Parameter(..) | Expr::Literal(_) | Expr::Null | Expr::RowCount | Expr::Connection | Expr::ErrInfo(_) | Expr::Clock(..) | Expr::TriggerAction | Expr::ColumnDefault(..) => {}
+            Expr::Variable(_) | Expr::Parameter(..) | Expr::Literal(_) | Expr::Null | Expr::RowCount | Expr::Connection | Expr::SessionName(_) | Expr::ErrInfo(_) | Expr::Clock(..) | Expr::TriggerAction | Expr::ColumnDefault(..) => {}
         }
     }
     fn boolean(&mut self, b: &Bool) {
@@ -7022,6 +7038,7 @@ fn expr_desc(
         }
         Expr::ErrInfo(7) => None,
         Expr::ErrInfo(_) => Some(SlotDesc { dtype: dtype::LONG, len: 4, charset: 0, coll: 0, scale: 0 }),
+        Expr::SessionName(_) => Some(SlotDesc { dtype: dtype::VARYING, len: 252, charset: 4, coll: 0, scale: 0 }),
         Expr::RowCount | Expr::Connection | Expr::TriggerAction => Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0, scale: 0 }),
     }
 }
@@ -18213,6 +18230,7 @@ impl<'a> Exec<'a> {
                 self.eval(value)?
             }
             Expr::RowCount => Value::Int(self.affected.count()),
+            Expr::SessionName(verb) => SESSION_NAMES.get().map_or(Value::Null, |f| Value::Text(f(*verb == blr::CURRENT_ROLE))),
             Expr::Connection => CONNECTION.with(|c| c.get()).map_or(Value::Null, Value::Int),
             Expr::ErrInfo(kind) => {
                 let (_, gds, sql, state) = match &self.caught {
@@ -18956,9 +18974,18 @@ impl<'a> Exec<'a> {
                     Some(Ok(_)) if self.frames[fi].recno.is_none() && self.frames[fi].row.is_empty() => Value::Null,
                     Some(Ok(expr)) => {
                         let row = self.frames[fi].row.clone();
-                        self.frames.push(StreamFrame { context: 0, relation: Some(rel_name), row, recno: None, txn: None, slot_descs: None });
+                        // (its contexts are its own: a subquery's stream of the
+                        // number of one around it is another stream)
+                        let own = StreamFrame { context: 0, relation: Some(rel_name), row, recno: None, txn: None, slot_descs: None };
+                        let around = (
+                            std::mem::replace(&mut self.frames, vec![own]),
+                            std::mem::replace(&mut self.needs, WHOLE_NEEDS.with(|n| n.clone())),
+                            std::mem::take(&mut self.sort_fields),
+                            std::mem::take(&mut self.keyed_contexts),
+                            std::mem::take(&mut self.pushed),
+                        );
                         let v = self.eval(&expr);
-                        self.frames.pop();
+                        (self.frames, self.needs, self.sort_fields, self.keyed_contexts, self.pushed) = around;
                         v?
                     }
                 }
@@ -19003,7 +19030,7 @@ impl<'a> Exec<'a> {
                     // as `blr_field 0`, and a slot read answered NULL for
                     // every manager in ORG_CHART)
                     let c = computed_field_blr(file, ps, rel_name, name)
-                        .map(|b| parse_value_blr(&b).map(|e| std::rc::Rc::new(as_the_field(file, ps, rel_name, name, e))));
+                        .map(|b| settled_value(file, ps, &b).map(|e| std::rc::Rc::new(as_the_field(file, ps, rel_name, name, e))));
                     Ok::<_, String>((f, c))
                 })?;
                 self.field_ids.entry(rel_name.to_string()).or_default().insert(name.to_string(), (f, c.clone()));
@@ -19544,6 +19571,14 @@ static REQUEST_INSTANT: std::sync::OnceLock<fn() -> (i32, u32)> = std::sync::Onc
 /// Set where the clock keywords read their instant from ([clock_value]).
 pub fn set_request_instant(f: fn() -> (i32, u32)) {
     REQUEST_INSTANT.get_or_init(|| f);
+}
+
+/// The name of the session's user, or of its role.
+static SESSION_NAMES: std::sync::OnceLock<fn(bool) -> String> = std::sync::OnceLock::new();
+
+/// Set where CURRENT_USER and CURRENT_ROLE read their names from.
+pub fn set_session_names(f: fn(bool) -> String) {
+    SESSION_NAMES.get_or_init(|| f);
 }
 
 /// A clock keyword by its name ([clock_value]); None for any other word.
@@ -20624,7 +20659,7 @@ fn expr_has_double_literal(e: &Expr) -> bool {
         Expr::Via(_, _, els) => expr_has_double_literal(els),
         Expr::BoolAsValue(b) => bool_has_double_literal(b),
         Expr::Function(_, _, args) | Expr::SubFunction(_, args) | Expr::SysFn(_, args) => args.iter().any(expr_has_double_literal),
-        Expr::Field(..) | Expr::Variable(_) | Expr::Parameter(..) | Expr::Fid(..) | Expr::Null | Expr::RowCount | Expr::Connection | Expr::ErrInfo(_) | Expr::Clock(..) | Expr::TriggerAction | Expr::ColumnDefault(..) => false,
+        Expr::Field(..) | Expr::Variable(_) | Expr::Parameter(..) | Expr::Fid(..) | Expr::Null | Expr::RowCount | Expr::Connection | Expr::SessionName(_) | Expr::ErrInfo(_) | Expr::Clock(..) | Expr::TriggerAction | Expr::ColumnDefault(..) => false,
     }
 }
 
@@ -21451,6 +21486,35 @@ fn odd_text(file: &fire_crab_ods::Image, page_size: usize, table: &str) -> bool 
             .iter()
             .any(|(_, descs)| descs.iter().any(|d| matches!(d.dtype, TEXT | VARYING) && !matches!(d.sub_type, 0 | 2..=4)))
     })
+}
+
+/// A computed column's expression, the views and procedures its subqueries
+/// read found as [settled] finds a body's.
+fn settled_value(file: &fire_crab_ods::Image, page_size: usize, blr: &[u8]) -> Result<Expr, String> {
+    let value = parse_value_blr(blr)?;
+    let text = format!("{value:?}");
+    if !text.contains("Rse {") {
+        return Ok(value);
+    }
+    let request = Request {
+        messages: Vec::new(),
+        declares: 0,
+        var_slots: Vec::new(),
+        body: Stmt::Assign(value, Target::Variable(0)),
+        uses_generators: false,
+        writes: false,
+        order: Vec::new(),
+        subs: Vec::new(),
+        calls: Vec::new(),
+        streamed: text.contains("Procedure {"),
+        may_write: false,
+        only_here: false,
+        kept: TreeFacts::default(),
+    };
+    match settled(file, page_size, request)?.body {
+        Stmt::Assign(value, _) => Ok(value),
+        _ => Err("a computed column's expression lost".into()),
+    }
 }
 
 /// A stored body's request with its views replaced by what they are, and the
