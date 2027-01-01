@@ -218,6 +218,14 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
+## 2027-01-01 — arguments by name, faster DDL (`ods`, `dsql`, `exe`, `wire`)
+
+**Faster**
+- DDL in a database with many objects: a walk of a system table compares the name in the stored row and decodes only the
+  rows that have it; a record is unpacked into a buffer of its size; the functions' signatures are found by name. With
+  200 of each object, CREATE VIEW 191 -> 40 ms, CREATE FUNCTION 24 -> 8.5, DROP PROCEDURE 33 -> 9, CREATE PROCEDURE
+  14 -> 4.
+
 ## v0.5.99 — 2027-01-01
 
 Domains, private package members and nested procedures read as rows in compiled code;

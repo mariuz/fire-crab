@@ -7956,7 +7956,7 @@ fn catalog_names_charset(db: &Database, name: &str) -> bool {
         };
         let fid = |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
         let (Some(name_f), kind_f) = (fid(field), fid("RDB$FIELD_NAME")) else { continue };
-        for_each_catalog_record(db, rel, &[(0u8, descs)], usize::MAX, |v| {
+        for_each_catalog_named(db, rel, &[(0u8, descs)], name_f, &[&name], |v| {
             let named = matches!(v.get(name_f), Some(Value::Text(t)) if t.trim_end() == name);
             let of_sets = !alias
                 || kind_f.is_some_and(|k| matches!(v.get(k), Some(Value::Text(t)) if t.trim_end() == "RDB$CHARACTER_SET_NAME"));
@@ -19844,7 +19844,7 @@ fn not_null_fids_uncached(db: &Database, table: &str) -> Vec<usize> {
     // DS)` refuses an omitted S with isc_not_valid on "TS"."S")
     let mut by_source: Vec<(usize, String)> = Vec::new();
     let fmts = vec![(0u8, descs.clone())];
-    for_each_catalog_record(db, 5, &fmts, usize::MAX, |values| {
+    for_each_catalog_named(db, 5, &fmts, rel_fid, &[&want_rel], |values| {
         let is_rel = matches!(values.get(rel_fid), Some(Value::Text(t)) if t.trim_end() == want_rel);
         if !is_rel {
             return;
@@ -19865,7 +19865,7 @@ fn not_null_fids_uncached(db: &Database, table: &str) -> Vec<usize> {
                 let ffid = |name: &str| fcols.iter().find(|c| c.name == name).map(|c| c.field_id as usize);
                 if let (Some(fname), Some(fnn)) = (ffid("RDB$FIELD_NAME"), ffid("RDB$NULL_FLAG")) {
                     let ffmts = vec![(0u8, fdescs.clone())];
-                    for_each_catalog_record(db, 2, &ffmts, usize::MAX, |values| {
+                    for_each_catalog_named(db, 2, &ffmts, fname, &by_source.iter().map(|(_, s)| &s[..]).collect::<Vec<_>>(), |values| {
                         if !matches!(values.get(fnn), Some(Value::Int(1))) {
                             return;
                         }
@@ -19933,7 +19933,7 @@ fn identity_columns_uncached(db: &Database, table: &str) -> Vec<(usize, String, 
     };
     let mut out = Vec::new();
     let fmts = vec![(0u8, descs.clone())];
-    for_each_catalog_record(db, 5, &fmts, usize::MAX, |values| {
+    for_each_catalog_named(db, 5, &fmts, rel_fid, &[&want_rel], |values| {
         let is_rel = matches!(values.get(rel_fid), Some(Value::Text(t)) if t.trim_end() == want_rel);
         if !is_rel {
             return;
@@ -19997,7 +19997,7 @@ fn computed_sources_uncached(
     // (field id, field source) of the table's columns
     let mut members: Vec<(usize, String)> = Vec::new();
     let fmts = vec![(0u8, rf_descs.clone())];
-    for_each_catalog_record(db, 5, &fmts, usize::MAX, |values| {
+    for_each_catalog_named(db, 5, &fmts, rel_f, &[&want_rel], |values| {
         let is_rel = matches!(values.get(rel_f), Some(Value::Text(t)) if t.trim_end() == want_rel);
         if !is_rel {
             return;
@@ -20028,7 +20028,7 @@ fn computed_sources_uncached(
     };
     let mut blobs: Vec<(usize, u16, u64)> = Vec::new();
     let fmts2 = vec![(0u8, f_descs.clone())];
-    for_each_catalog_record(db, 2, &fmts2, usize::MAX, |values| {
+    for_each_catalog_named(db, 2, &fmts2, name_f, &members.iter().map(|(_, s)| &s[..]).collect::<Vec<_>>(), |values| {
         let Some(Value::Text(fname)) = values.get(name_f) else { return };
         let fname = fname.trim_end();
         for (id, src) in &members {
@@ -20632,7 +20632,7 @@ fn table_defaults(
     let rf_fmts = vec![(0u8, rf_descs.clone())];
     // (fid, column default blob, domain source name)
     let mut omitted: Vec<(usize, Option<(u16, u64)>, String)> = Vec::new();
-    for_each_catalog_record(db, 5, &rf_fmts, usize::MAX, |values| {
+    for_each_catalog_named(db, 5, &rf_fmts, rel_f, &[&want_rel], |values| {
         let is_rel = matches!(values.get(rel_f), Some(Value::Text(t)) if t.trim_end() == want_rel);
         if !is_rel {
             return;
@@ -20686,7 +20686,7 @@ fn table_defaults(
         let (fname_f, fdef_f) = (ffid("RDB$FIELD_NAME")?, ffid("RDB$DEFAULT_VALUE")?);
         let f_fmts = vec![(0u8, f_descs.clone())];
         let mut blobs: Vec<(usize, u16, u64)> = Vec::new();
-        for_each_catalog_record(db, 2, &f_fmts, usize::MAX, |values| {
+        for_each_catalog_named(db, 2, &f_fmts, fname_f, &pending.iter().map(|(_, s)| &s[..]).collect::<Vec<_>>(), |values| {
             let Some(Value::Text(fname)) = values.get(fname_f) else { return };
             let fname = fname.trim_end();
             for (fid, src) in &pending {
@@ -24014,7 +24014,7 @@ fn user_triggers_read(db: &Database, table: &str, dml: &DmlGuard) -> Option<Vec<
     let mut out: Vec<TrigDef> = Vec::new();
     let mut refuse = false;
     let mut by_blr: Vec<String> = Vec::new();
-    for_each_catalog_record(db, trel, &fmts, usize::MAX, |values| {
+    for_each_catalog_named(db, trel, &fmts, rel_f, &[&want_rel], |values| {
         if refuse {
             return;
         }
@@ -24589,7 +24589,7 @@ fn check_predicates_uncached(
     let mut fk_unknown = false;
     let mut fk_update_trigs: Vec<String> = Vec::new();
     let fmts = vec![(0u8, t_descs.clone())];
-    for_each_catalog_record(db, trel, &fmts, usize::MAX, |values| {
+    for_each_catalog_named(db, trel, &fmts, rel_f, &[&want_rel], |values| {
         let is_rel = matches!(values.get(rel_f), Some(Value::Text(t)) if t.trim_end() == want_rel);
         if !is_rel {
             return;
@@ -24983,7 +24983,7 @@ fn domain_check_predicates_uncached(
     );
     let mut by_source: Vec<(usize, String)> = Vec::new(); // (fid, field source)
     let fmts = vec![(0u8, rf_descs.clone())];
-    for_each_catalog_record(db, 5, &fmts, usize::MAX, |values| {
+    for_each_catalog_named(db, 5, &fmts, rel_f, &[&want_rel], |values| {
         let is_rel = matches!(values.get(rel_f), Some(Value::Text(t)) if t.trim_end() == want_rel);
         if !is_rel {
             return;
@@ -25014,7 +25014,7 @@ fn domain_check_predicates_uncached(
     // domain's name verbatim, and "dm2" and DM2 are DIFFERENT domains -
     // a case-blind find bound the wrong domain's check (review-caught:
     // fc stored rows the engine refuses)
-    for_each_catalog_record(db, 2, &ffmts, usize::MAX, |values| {
+    for_each_catalog_named(db, 2, &ffmts, fname_f, &by_source.iter().map(|(_, s)| &s[..]).collect::<Vec<_>>(), |values| {
         let Some(Value::Text(n)) = values.get(fname_f) else { return };
         let n = n.trim_end();
         if !by_source.iter().any(|(_, s)| s == n) {
@@ -25237,7 +25237,7 @@ fn constraint_for_index(db: &Database, index_name: &str) -> Option<String> {
     let rel = fire_crab_ods::resolve_relation(&db.bytes(), db.page_size, "RDB$RELATION_CONSTRAINTS")?;
     let fmts = vec![(0u8, descs.clone())];
     let mut found: Option<String> = None;
-    for_each_catalog_record(db, rel, &fmts, usize::MAX, |values| {
+    for_each_catalog_named(db, rel, &fmts, ix_f, &[&index_name], |values| {
         if found.is_some() {
             return;
         }
@@ -32056,7 +32056,7 @@ fn domain_type_spelling(db: &Database, name: &str, type_of: bool) -> Option<Stri
     let fmts = vec![(0u8, descs.clone())];
     let name_f = fid("RDB$FIELD_NAME")?;
     let mut row: Option<Vec<Value>> = None;
-    for_each_catalog_record(db, rel, &fmts, usize::MAX, |v| {
+    for_each_catalog_named(db, rel, &fmts, name_f, &[&name], |v| {
         if matches!(v.get(name_f), Some(Value::Text(t)) if t.trim_end() == name) {
             row = Some(v.to_vec());
         }
@@ -35378,7 +35378,7 @@ fn exception_identity(db: &Database, name: &str) -> Option<(i64, String)> {
     let rel = fire_crab_ods::resolve_relation(&db.bytes(), db.page_size, "RDB$EXCEPTIONS")?;
     let fmts = vec![(0u8, descs.clone())];
     let mut found = None;
-    for_each_catalog_record(db, rel, &fmts, usize::MAX, |values| {
+    for_each_catalog_named(db, rel, &fmts, name_f, &[&name], |values| {
         let is_it = matches!(values.get(name_f),
             Some(Value::Text(t)) if t.trim_end() == name);
         if !is_it {
@@ -35869,7 +35869,7 @@ fn exception_exists(db: &Database, name: &str) -> bool {
     };
     let fmts = vec![(0u8, descs.clone())];
     let mut found = false;
-    for_each_catalog_record(db, rel, &fmts, usize::MAX, |values| {
+    for_each_catalog_named(db, rel, &fmts, name_f, &[&name], |values| {
         if matches!(values.get(name_f), Some(Value::Text(t)) if t.trim_end() == name) {
             found = true;
         }
@@ -59229,7 +59229,7 @@ fn index_sources(db: &Database, rel_name: &str, index_id: u8) -> Option<(Option<
     let irel = fire_crab_ods::resolve_relation(&db.bytes(), db.page_size, "RDB$INDICES")?;
     let fmts = vec![(0u8, idescs.clone())];
     let mut found: Option<(Value, Value)> = None;
-    for_each_catalog_record(db, irel, &fmts, usize::MAX, |values| {
+    for_each_catalog_named(db, irel, &fmts, rn_f, &[&rel_name], |values| {
         if found.is_some() {
             return;
         }
@@ -59747,7 +59747,7 @@ fn index_error_names(db: &Database, table: &str, index_id: u8) -> Option<(String
     let rel = fire_crab_ods::resolve_relation(&db.bytes(), db.page_size, "RDB$INDICES")?;
     let fmts = vec![(0u8, descs.clone())];
     let mut found: Option<String> = None;
-    for_each_catalog_record(db, rel, &fmts, usize::MAX, |values| {
+    for_each_catalog_named(db, rel, &fmts, rn_f, &[&want_rel], |values| {
         if found.is_some() {
             return;
         }
@@ -65517,7 +65517,7 @@ fn with_lock_relation_refusal(db: &Database, name: &str) -> Option<EvalErr> {
         (fid("RDB$SCHEMA_NAME"), fid("RDB$SYSTEM_FLAG"), fid("RDB$RELATION_TYPE"));
     let fmts = vec![(0u8, rdescs)];
     let mut found: Option<(String, i64, i64)> = None;
-    for_each_catalog_record(db, 6, &fmts, usize::MAX, |v| {
+    for_each_catalog_named(db, 6, &fmts, name_f, &[&want_rel], |v| {
         let hit = matches!(v.get(name_f), Some(Value::Text(t)) if t.trim_end() == want_rel);
         if !hit || found.is_some() {
             return;
@@ -76220,7 +76220,7 @@ fn view_field_bases(db: &Database, view: &str) -> Option<Vec<(String, Option<Str
     );
     let fmts = vec![(0u8, descs)];
     let mut out: Vec<(i64, String, Option<String>)> = Vec::new();
-    for_each_catalog_record(db, 5, &fmts, usize::MAX, |v| {
+    for_each_catalog_named(db, 5, &fmts, rel_f, &[&want_rel], |v| {
         let is_rel = matches!(v.get(rel_f),
             Some(Value::Text(t)) if t.trim_end() == want_rel);
         if !is_rel {
@@ -76258,7 +76258,7 @@ fn view_check_triggers(db: &Database, view: &str) -> Option<(Option<String>, Opt
     let fmts = vec![(0u8, descs)];
     let mut upd: Option<String> = None;
     let mut ins: Option<String> = None;
-    for_each_catalog_record(db, trel, &fmts, usize::MAX, |v| {
+    for_each_catalog_named(db, trel, &fmts, rel_f, &[&want_rel], |v| {
         let is_rel = matches!(v.get(rel_f),
             Some(Value::Text(t)) if t.trim_end() == want_rel);
         if !is_rel || !matches!(v.get(sys_f), Some(Value::Int(5))) {
@@ -78376,7 +78376,7 @@ fn relation_schema_read(db: &Database, name: &str) -> Option<String> {
     let flag_f = fid("RDB$SYSTEM_FLAG");
     let fmts = vec![(0u8, rdescs)];
     let mut found: Option<String> = None;
-    for_each_catalog_record(db, 6, &fmts, usize::MAX, |v| {
+    for_each_catalog_named(db, 6, &fmts, name_f, &[&want_rel], |v| {
         let hit = matches!(v.get(name_f),
             Some(Value::Text(t)) if t.trim_end() == want_rel);
         if !hit || found.is_some() {
@@ -91937,11 +91937,26 @@ impl<'a> ReadView<'a> {
         page_seq: u32,
     ) -> Option<Vec<Value>> {
         let (image, format) = self.version(bytes, page_size, r)?;
+        self.decoded(page_size, formats, defaults, r, page_seq, &image, format)
+    }
+
+    /// (the second half of [ReadView::values])
+    #[allow(clippy::too_many_arguments)]
+    fn decoded(
+        &self,
+        page_size: usize,
+        formats: &[(u8, Vec<Descriptor>)],
+        defaults: &[(usize, Value)],
+        r: &fire_crab_ods::RecordHeader,
+        page_seq: u32,
+        image: &[u8],
+        format: u8,
+    ) -> Option<Vec<Value>> {
         let descs = formats
             .iter()
             .find(|(n, _)| *n == format)
             .or_else(|| formats.iter().max_by_key(|(n, _)| *n))?;
-        let values = decode_record(&image, &descs.1);
+        let values = decode_record(image, &descs.1);
         // ...and then CONVERTED into the newest format's scale, because
         // every reader downstream was described in that one and a
         // scaled numeric travels as a raw mantissa ([present_through]).
@@ -93285,6 +93300,38 @@ fn for_each_catalog_record<F: FnMut(&[Value])>(
     })
 }
 
+/// [for_each_catalog_record] of the rows whose column `at` may hold one of
+/// `names` (the caller asks again): the others are not decoded.
+fn for_each_catalog_named<F: FnMut(&[Value])>(
+    db: &Database,
+    rel: u16,
+    formats: &[(u8, Vec<Descriptor>)],
+    at: usize,
+    names: &[&str],
+    mut f: F,
+) {
+    let Some((_, descs)) = formats.iter().max_by_key(|(n, _)| *n) else { return };
+    let was = CATALOG_WALK.with(|c| c.replace(true));
+    db.reserve_relation_read(rel);
+    let image = db.bytes();
+    let defaults = newest_format_defaults(db, rel);
+    let view = ReadView::of(db, &image);
+    let key = fire_crab_ods::names::NameKey::of(descs, at, names);
+    for dp_no in scanned_pages(&image, db.page_size, rel) {
+        let Some(dp) = fire_crab_ods::page_at(&image, db.page_size, dp_no).and_then(DataPage::decode) else { continue };
+        for r in dp.records() {
+            let Some((row, format)) = view.version(&image, db.page_size, &r) else { continue };
+            if !key.may_be(&row) {
+                continue;
+            }
+            if let Some(v) = view.decoded(db.page_size, formats, &defaults, &r, dp.sequence, &row, format) {
+                f(&fire_crab_ods::names::guard_row(v, descs));
+            }
+        }
+    }
+    CATALOG_WALK.with(|c| c.set(was));
+}
+
 /// The client's own text for a routine's source map, its names as the
 /// compiled text has them.
 fn set_source_text(text: Option<String>) {
@@ -93313,6 +93360,32 @@ fn kept_catalog_rows(
         for_each_catalog_record(db, rel, formats, usize::MAX, |v| rows.push(v.to_vec()));
         std::rc::Rc::new(rows)
     })
+}
+
+/// ...those of them whose column `at` holds `name`. `what` names one
+/// relation's rows, and with them one column.
+fn kept_rows_named(
+    db: &Database,
+    what: &'static str,
+    rel: u16,
+    formats: &[(u8, Vec<Descriptor>)],
+    at: usize,
+    name: &str,
+    mut f: impl FnMut(&[Value]),
+) {
+    // (read inside: the index stands as long as the pages of its rows)
+    let kept = db_memo(db, "kept rows by name", what, || {
+        let rows = kept_catalog_rows(db, what, rel, formats);
+        let mut by: std::collections::HashMap<String, Vec<usize>> = Default::default();
+        for (i, v) in rows.iter().enumerate() {
+            if let Some(Value::Text(t)) = v.get(at) {
+                by.entry(t.trim_end().to_string()).or_default().push(i);
+            }
+        }
+        std::rc::Rc::new((rows, by))
+    });
+    let (rows, by) = &*kept;
+    by.get(name).into_iter().flatten().filter_map(|i| rows.get(*i)).for_each(|v| f(v));
 }
 
 /// Returns the LIMBO transaction the walk stopped on, 0 when none -
@@ -143290,7 +143363,7 @@ fn procedure_defined(db: &Database, name: &str) -> bool {
     let (schema_f, pkg_f) = (fid("RDB$SCHEMA_NAME"), fid("RDB$PACKAGE_NAME"));
     let fmts = vec![(0u8, descs)];
     let mut found = false;
-    for_each_catalog_record(db, 26, &fmts, usize::MAX, |v| {
+    for_each_catalog_named(db, 26, &fmts, name_f, &[&member], |v| {
         if found {
             return;
         }
@@ -143439,7 +143512,7 @@ fn load_procedure_read(db: &Database, name: &str) -> Option<ProcMeta> {
     // type for the body this one read
     let mut found = false;
     let mut found_schema: Option<String> = None;
-    for_each_catalog_record(db, 26, &pfmts, usize::MAX, |v| {
+    for_each_catalog_named(db, 26, &pfmts, name_f, &[&name], |v| {
         let hit = matches!(v.get(name_f),
             Some(Value::Text(t)) if t.trim_end() == name);
         if !hit || found || !row_visible(v, schema_f, pkg_f) {
@@ -143527,7 +143600,7 @@ fn load_procedure_read(db: &Database, name: &str) -> Option<ProcMeta> {
     // relation, and merging them in was the probed arity error
     let (cschema_f, cpkg_f) = (cfid("RDB$SCHEMA_NAME"), cfid("RDB$PACKAGE_NAME"));
     let cfmts = vec![(0u8, cdescs)];
-    for_each_catalog_record(db, 27, &cfmts, usize::MAX, |v| {
+    for_each_catalog_named(db, 27, &cfmts, pn_f, &[&name], |v| {
         let hit = matches!(v.get(pn_f),
             Some(Value::Text(t)) if t.trim_end() == name);
         if !hit || !row_visible(v, cschema_f, cpkg_f) {
@@ -143670,7 +143743,7 @@ fn package_body_source(db: &Database, schema: &str, pkg: &str) -> Option<String>
     let fmts = vec![(0u8, descs)];
     let mut body: Option<String> = None;
     let mut found = false;
-    for_each_catalog_record(db, rel, &fmts, usize::MAX, |v| {
+    for_each_catalog_named(db, rel, &fmts, name_f, &[&pkg], |v| {
         if found {
             return;
         }
@@ -144743,7 +144816,7 @@ fn domain_row_of(db: &Database, dom: &str) -> Option<(Descriptor, bool, Option<S
     };
     let mut out = None;
     let mut bad = false;
-    kept_catalog_rows(db, "domain rows", rel, &[(0u8, descs)]).iter().for_each(|v| {
+    kept_rows_named(db, "domain rows", rel, &[(0u8, descs)], name_f, dom, |v| {
         if !matches!(v.get(name_f), Some(Value::Text(t)) if t.trim_end() == dom) {
             return;
         }
@@ -156280,7 +156353,7 @@ fn load_function(db: &Database, name: &str) -> Option<ProcMeta> {
     let mut body_at: Option<(usize, usize)> = None;
     let mut found = false;
     let mut found_schema: Option<String> = None;
-    kept_catalog_rows(db, "function rows", 14, &ffmts).iter().for_each(|v| {
+    kept_rows_named(db, "function rows", 14, &ffmts, name_f, name, |v| {
         let hit = matches!(v.get(name_f), Some(Value::Text(t)) if t.trim_end() == name);
         if !hit || found || !row_visible(v, schema_f, pkg_f) {
             return;
@@ -156329,7 +156402,7 @@ fn load_function(db: &Database, name: &str) -> Option<ProcMeta> {
     let mut not_null_pos: Vec<i64> = Vec::new();
     let mut type_of_pos: Vec<i64> = Vec::new();
     let amech_f = afid("RDB$ARGUMENT_MECHANISM");
-    kept_catalog_rows(db, "function argument rows", 15, &afmts).iter().for_each(|v| {
+    kept_rows_named(db, "function argument rows", 15, &afmts, an_f, name, |v| {
         let hit = matches!(v.get(an_f), Some(Value::Text(t)) if t.trim_end() == name);
         if !hit || !row_visible(v, aschema_f, apkg_f) {
             return;

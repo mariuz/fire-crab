@@ -40,7 +40,7 @@ pub fn unpack(input: &[u8]) -> Option<Vec<u8>> {
 /// the prefix it returns is the same bytes the full unpack would have put
 /// there.
 pub fn unpack_prefix(input: &[u8], min_len: usize) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity((input.len() * 2).min(min_len.saturating_add(64)));
+    let mut out = Vec::with_capacity(unpacked_len(input).min(min_len.saturating_add(128)));
     let mut i = 0usize;
     while i < input.len() {
         if out.len() >= min_len {
@@ -88,6 +88,25 @@ pub fn unpack_prefix(input: &[u8], min_len: usize) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+/// How long the record is, by its control bytes alone: a system row is
+/// mostly runs, and its buffer grew five or six times. A wrong stream's
+/// answer is only a first capacity, and no more than a page's record takes.
+fn unpacked_len(input: &[u8]) -> usize {
+    let (mut i, mut len) = (0usize, 0usize);
+    while let Some(c) = input.get(i) {
+        let c = *c as i8;
+        let (run, step) = match c {
+            0.. => (c as usize, 1 + c as usize),
+            -1 => (input.get(i + 1..i + 3).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]) as usize), 4),
+            -2 => (input.get(i + 1..i + 5).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize), 6),
+            _ => (-(c as i32) as usize, 2),
+        };
+        len = len.saturating_add(run);
+        i += step;
+    }
+    len.min(65_536)
 }
 
 /// `Compressor::unpack` (sqz.cpp:462) with the engine's own contract:

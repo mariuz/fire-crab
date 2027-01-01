@@ -21030,6 +21030,8 @@ fn catalog_read(
         keys.iter().map(|(c, v)| fid(c).map(|f| (f, *v))).collect::<Option<_>>()?;
     let want_f: Vec<usize> = want.iter().map(|w| fid(w)).collect::<Option<_>>()?;
     let mut out = Vec::new();
+    let names: Vec<[&str; 1]> = key_f.iter().map(|(_, v)| [*v]).collect();
+    let marks: Vec<_> = key_f.iter().zip(&names).map(|((f, _), n)| fire_crab_ods::names::NameKey::of(descs, *f, n)).collect();
     let tips = fire_crab_ods::tra::TipChain::read(file, page_size);
     for dp_no in relation_data_pages(file, page_size, rel) {
         let Some(dp) = fire_crab_ods::page_at(file, page_size, dp_no).and_then(DataPage::decode)
@@ -21038,6 +21040,9 @@ fn catalog_read(
         };
         for r in dp.records() {
             let Some(image) = fire_crab_ods::data::catalog_image(file, page_size, &r, tips.as_ref()) else { continue };
+            if !marks.iter().all(|m| m.may_be(&image)) {
+                continue;
+            }
             let values = fire_crab_ods::names::guard_row(decode_record(&image, descs), descs);
             let hit = key_f.iter().all(|(f, v)| {
                 matches!(values.get(*f), Some(Value::Text(t)) if t.trim_end() == *v)

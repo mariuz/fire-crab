@@ -493,10 +493,10 @@ fn walk_rows(
     walk_images(file, page_size, rel, |image| cb(&decode_names(image, descs)));
 }
 
-/// [walk_rows] for the rows whose field `at` holds `name` (trimmed, either
-/// case: the caller says what else they must be). One field of the others
-/// is decoded, not all: a restore asks this once per object of a catalog
-/// with thousands of rows.
+/// [walk_rows] for the rows whose field `at` may hold `name` (the caller
+/// asks again, and says what else they must be). The others are not decoded:
+/// every DDL statement asks for a few objects of a catalog with thousands
+/// of rows.
 fn walk_rows_named(
     file: &crate::Image,
     page_size: usize,
@@ -506,9 +506,10 @@ fn walk_rows_named(
     name: &str,
     mut cb: impl FnMut(&[Value]),
 ) {
-    let Some(desc) = descs.get(at) else { return };
+    let names = [name];
+    let key = crate::names::NameKey::of(descs, at, &names);
     walk_images(file, page_size, rel, |image| {
-        if text_eq(Some(&crate::format::decode_field(image, desc, at)), &crate::names::bare(name)) {
+        if key.may_be(image) {
             cb(&decode_names(image, descs));
         }
     });
@@ -1592,7 +1593,7 @@ fn relation_trigger_names(file: &crate::Image, page_size: usize, table: &str) ->
                 if let (Some(cn_f), Some(ct_f), Some(crn_f)) =
                     (rf("RDB$CONSTRAINT_NAME"), rf("RDB$CONSTRAINT_TYPE"), rf("RDB$RELATION_NAME"))
                 {
-                    walk_rows(file, page_size, rc_rel, rc_descs, |v| {
+                    walk_rows_named(file, page_size, rc_rel, rc_descs, crn_f, table, |v| {
                         if !text_is(v.get(crn_f), table) {
                             return;
                         }
@@ -1636,7 +1637,7 @@ fn relation_trigger_names(file: &crate::Image, page_size: usize, table: &str) ->
     };
     let mut user: Vec<(i64, String)> = Vec::new();
     let mut constraint: Vec<(i64, String)> = Vec::new();
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, rn_f, table, |v| {
         if !text_is(v.get(rn_f), table) {
             return;
         }
@@ -2344,7 +2345,7 @@ pub fn domain_exists(file: &crate::Image, page_size: usize, name: &str) -> bool 
         None => return false,
     };
     let mut found = false;
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, name_f, name, |v| {
         if text_eq(v.get(name_f), name) {
             found = true;
         }
@@ -2461,7 +2462,7 @@ fn domain_dependents(
     let fn_f = sys_fid(file, page_size, "RDB$RELATION_FIELDS", "RDB$FIELD_NAME")?;
     let src_f = sys_fid(file, page_size, "RDB$RELATION_FIELDS", "RDB$FIELD_SOURCE")?;
     let mut out = Vec::new();
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, src_f, name, |v| {
         if text_eq(v.get(src_f), name) {
             if let (Some(Value::Text(t)), Some(Value::Text(c))) = (v.get(rn_f), v.get(fn_f)) {
                 out.push((t.trim_end().to_string(), c.trim_end().to_string()));
@@ -2485,7 +2486,7 @@ fn domain_user(file: &crate::Image, page_size: usize, name: &str) -> Option<(Str
     let fid = |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
     let (rn_f, src_f, fn_f) = (fid("RDB$RELATION_NAME")?, fid("RDB$FIELD_SOURCE")?, fid("RDB$FIELD_NAME")?);
     let mut used = None;
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, src_f, name, |v| {
         if used.is_none() && text_eq(v.get(src_f), name) {
             if let (Some(Value::Text(t)), Some(Value::Text(f))) = (v.get(rn_f), v.get(fn_f)) {
                 used = Some((t.trim_end().to_string(), f.trim_end().to_string()));
@@ -2682,7 +2683,7 @@ pub fn drop_filter(file: &mut crate::Image, page_size: usize, name: &str) -> Res
     ) {
         if let Some((_, descs)) = formats.iter().max_by_key(|(n, _)| *n) {
             let w = want.clone();
-            walk_rows(file, page_size, rel, descs, |v| {
+            walk_rows_named(file, page_size, rel, descs, name_f, &w, |v| {
                 if class.is_none() && text_eq(v.get(name_f), &w) {
                     if let Some(Value::Text(t)) = v.get(cls_f_src) {
                         class = Some(t.trim_end().to_string());
@@ -2693,11 +2694,11 @@ pub fn drop_filter(file: &mut crate::Image, page_size: usize, name: &str) -> Res
     }
     {
         let w = want.clone();
-        delete_catalog_rows(file, page_size, "RDB$FILTERS", move |v| text_eq(v.get(name_f), &w))?;
+        delete_catalog_named(file, page_size, "RDB$FILTERS", name_f, &w.to_string(), move |v| text_eq(v.get(name_f), &w))?;
     }
     if let Some(class) = class {
         let cls_f = sys_fid(file, page_size, "RDB$SECURITY_CLASSES", "RDB$SECURITY_CLASS")?;
-        delete_catalog_rows(file, page_size, "RDB$SECURITY_CLASSES", move |v| {
+        delete_catalog_named(file, page_size, "RDB$SECURITY_CLASSES", cls_f, &class.to_string(), move |v| {
             text_eq(v.get(cls_f), &class)
         })?;
     }
@@ -2719,7 +2720,7 @@ pub fn drop_function(file: &mut crate::Image, page_size: usize, name: &str) -> R
         let pkg_f = fid("RDB$PACKAGE_NAME");
         let mut class = None;
         let mut found = false;
-        walk_rows(file, page_size, rel, descs, |v| {
+        walk_rows_named(file, page_size, rel, descs, name_f, &want, |v| {
             if !found && text_eq(v.get(name_f), &want) && !matches!(pkg_f.and_then(|f| v.get(f)), Some(Value::Text(_))) {
                 found = true;
                 if let Some(Value::Text(t)) = cls_f.and_then(|f| v.get(f)) {
@@ -2746,7 +2747,7 @@ pub fn drop_function(file: &mut crate::Image, page_size: usize, name: &str) -> R
         // its RDB$PACKAGE_NAME is Text where the plain function's is NULL, so
         // gather (and below, delete) only the plain rows - never the member's
         let apk_f = sys_fid(file, page_size, "RDB$FUNCTION_ARGUMENTS", "RDB$PACKAGE_NAME")?;
-        walk_rows(file, page_size, rel, descs, |v| {
+        walk_rows_named(file, page_size, rel, descs, fn_f, &want, |v| {
             if text_eq(v.get(fn_f), &want)
                 && !matches!(v.get(apk_f), Some(Value::Text(_)))
             {
@@ -2763,7 +2764,7 @@ pub fn drop_function(file: &mut crate::Image, page_size: usize, name: &str) -> R
         let fid = sys_fid(file, page_size, "RDB$FUNCTION_ARGUMENTS", "RDB$FUNCTION_NAME")?;
         let pk = sys_fid(file, page_size, "RDB$FUNCTION_ARGUMENTS", "RDB$PACKAGE_NAME")?;
         let n = want.clone();
-        delete_catalog_rows(file, page_size, "RDB$FUNCTION_ARGUMENTS", move |v| {
+        delete_catalog_named(file, page_size, "RDB$FUNCTION_ARGUMENTS", fid, &n.to_string(), move |v| {
             text_eq(v.get(fid), &n) && !matches!(v.get(pk), Some(Value::Text(_)))
         })?;
     }
@@ -2772,25 +2773,25 @@ pub fn drop_function(file: &mut crate::Image, page_size: usize, name: &str) -> R
         let fid = sys_fid(file, page_size, "RDB$FUNCTIONS", "RDB$FUNCTION_NAME")?;
         let pk = sys_fid(file, page_size, "RDB$FUNCTIONS", "RDB$PACKAGE_NAME")?;
         let n = want.clone();
-        delete_catalog_rows(file, page_size, "RDB$FUNCTIONS", move |v| {
+        delete_catalog_named(file, page_size, "RDB$FUNCTIONS", fid, &n.to_string(), move |v| {
             text_eq(v.get(fid), &n) && !matches!(v.get(pk), Some(Value::Text(_)))
         })?;
     }
     if let Some(class) = class.filter(|_| !keeping()) {
         let fid = sys_fid(file, page_size, "RDB$SECURITY_CLASSES", "RDB$SECURITY_CLASS")?;
-        delete_catalog_rows(file, page_size, "RDB$SECURITY_CLASSES", move |v| text_eq(v.get(fid), &class))?;
+        delete_catalog_named(file, page_size, "RDB$SECURITY_CLASSES", fid, &class.to_string(), move |v| text_eq(v.get(fid), &class))?;
     }
     if !keeping() {
         let rel_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$RELATION_NAME")?;
         let obj_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$OBJECT_TYPE")?;
         let n = want.clone();
-        delete_catalog_rows(file, page_size, "RDB$USER_PRIVILEGES", move |v| text_eq(v.get(rel_f), &n) && int_eq(v.get(obj_f), 15))?;
+        delete_catalog_named(file, page_size, "RDB$USER_PRIVILEGES", rel_f, &n.to_string(), move |v| text_eq(v.get(rel_f), &n) && int_eq(v.get(obj_f), 15))?;
     }
     if crate::resolve_relation(file, page_size, "RDB$DEPENDENCIES").is_some() {
         let dn_f = sys_fid(file, page_size, "RDB$DEPENDENCIES", "RDB$DEPENDENT_NAME")?;
         let dt_f = sys_fid(file, page_size, "RDB$DEPENDENCIES", "RDB$DEPENDENT_TYPE")?;
         let n = want.clone();
-        delete_catalog_rows(file, page_size, "RDB$DEPENDENCIES", move |v| text_eq(v.get(dn_f), &n) && int_eq(v.get(dt_f), 15))?;
+        delete_catalog_named(file, page_size, "RDB$DEPENDENCIES", dn_f, &n.to_string(), move |v| text_eq(v.get(dn_f), &n) && int_eq(v.get(dt_f), 15))?;
     }
     delete_grants_to(file, page_size, &want, 15)?;
     advance_oldest_transactions(file, page_size)
@@ -2809,17 +2810,17 @@ pub fn drop_domain(file: &mut crate::Image, page_size: usize, name: &str) -> Res
     let class = domain_security_class(file, page_size, &want);
     let name_f = sys_fid(file, page_size, "RDB$FIELDS", "RDB$FIELD_NAME")?;
     let nm = want.clone();
-    delete_catalog_rows(file, page_size, "RDB$FIELDS", move |v| text_eq(v.get(name_f), &nm))?;
+    delete_catalog_named(file, page_size, "RDB$FIELDS", name_f, &nm.to_string(), move |v| text_eq(v.get(name_f), &nm))?;
     if let Some(class) = class {
         let cls_f = sys_fid(file, page_size, "RDB$SECURITY_CLASSES", "RDB$SECURITY_CLASS")?;
-        delete_catalog_rows(file, page_size, "RDB$SECURITY_CLASSES", move |v| {
+        delete_catalog_named(file, page_size, "RDB$SECURITY_CLASSES", cls_f, &class.to_string(), move |v| {
             text_eq(v.get(cls_f), &class)
         })?;
     }
     let rn_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$RELATION_NAME")?;
     let ot_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$OBJECT_TYPE")?;
     let dn = want.clone();
-    delete_catalog_rows(file, page_size, "RDB$USER_PRIVILEGES", move |v| {
+    delete_catalog_named(file, page_size, "RDB$USER_PRIVILEGES", rn_f, &dn.to_string(), move |v| {
         text_eq(v.get(rn_f), &dn) && matches!(v.get(ot_f), Some(Value::Int(9)))
     })?;
     // the rows the domain's CHECK recorded (type 4, a CHECK reading a
@@ -2832,7 +2833,7 @@ pub fn drop_domain(file: &mut crate::Image, page_size: usize, name: &str) -> Res
         let dn_f = sys_fid(file, page_size, "RDB$DEPENDENCIES", "RDB$DEPENDENT_NAME")?;
         let dt_f = sys_fid(file, page_size, "RDB$DEPENDENCIES", "RDB$DEPENDENT_TYPE")?;
         let dn = want.clone();
-        delete_catalog_rows(file, page_size, "RDB$DEPENDENCIES", move |v| {
+        delete_catalog_named(file, page_size, "RDB$DEPENDENCIES", dn_f, &dn.to_string(), move |v| {
             text_eq(v.get(dn_f), &dn) && (int_eq(v.get(dt_f), 3) || int_eq(v.get(dt_f), 4))
         })?;
     }
@@ -2849,7 +2850,7 @@ fn domain_security_class(file: &crate::Image, page_size: usize, dname: &str) -> 
     let name_f = fid("RDB$FIELD_NAME")?;
     let sc_f = fid("RDB$SECURITY_CLASS")?;
     let mut out = None;
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, name_f, dname, |v| {
         if out.is_none() && text_eq(v.get(name_f), dname) {
             if let Some(Value::Text(t)) = v.get(sc_f) {
                 out = Some(t.trim_end().to_string());
@@ -3086,7 +3087,7 @@ fn field_dimensions(file: &crate::Image, page_size: usize, fname: &str) -> Vec<(
         return Vec::new();
     };
     let mut dims: Vec<(i64, i32, i32)> = Vec::new();
-    walk_rows(file, page_size, 21, descs, |v| {
+    walk_rows_named(file, page_size, 21, descs, n_f, fname, |v| {
         if text_eq(v.get(n_f), fname) {
             let geti = |f: usize| match v.get(f) {
                 Some(Value::Int(i)) => *i,
@@ -3173,7 +3174,7 @@ fn resolve_domain_type(file: &crate::Image, page_size: usize, dname: &str) -> Op
         Option<(u16, u64)>,
         i64,
     )> = None;
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, name_f, dname, |v| {
         if found.is_none() && text_eq(v.get(name_f), dname) {
             let geti = |f: usize| match v.get(f) {
                 Some(Value::Int(i)) => *i,
@@ -3545,7 +3546,7 @@ pub fn alter_table_drop_column(
         let name_f = sys_fid(file, page_size, "RDB$INDICES", "RDB$INDEX_NAME")?;
         for slot in stale {
             let temp = format!("RDB$TEMP_DEPEND_{rel}_{slot}");
-            delete_catalog_rows(file, page_size, "RDB$INDICES", |v| text_is(v.get(name_f), &temp))?;
+            delete_catalog_named(file, page_size, "RDB$INDICES", name_f, &temp.to_string(), |v| text_is(v.get(name_f), &temp))?;
             if file.ddl_tx.is_some() {
                 file.ddl_deferred.push(crate::DdlDeferred::RemoveIndexTree { irt_page, rel, slot });
             } else {
@@ -3581,7 +3582,7 @@ pub fn alter_table_drop_column(
         let fld_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$FIELD_NAME")?;
         let kind_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$OBJECT_TYPE")?;
         let (t, c) = (table.clone(), col_up.clone());
-        delete_catalog_rows(file, page_size, "RDB$USER_PRIVILEGES", move |v| {
+        delete_catalog_named(file, page_size, "RDB$USER_PRIVILEGES", on_f, &t.to_string(), move |v| {
             text_is(v.get(on_f), &t) && text_is(v.get(fld_f), &c) && int_eq(v.get(kind_f), 0)
         })?;
     }
@@ -3670,7 +3671,7 @@ pub fn alter_table_drop_column(
         let dn_f = sys_fid(file, page_size, "RDB$DEPENDENCIES", "RDB$DEPENDENT_NAME")?;
         let dt_f = sys_fid(file, page_size, "RDB$DEPENDENCIES", "RDB$DEPENDENT_TYPE")?;
         let d = dom.clone();
-        delete_catalog_rows(file, page_size, "RDB$DEPENDENCIES", move |v| {
+        delete_catalog_named(file, page_size, "RDB$DEPENDENCIES", dn_f, &d.to_string(), move |v| {
             int_eq(v.get(dt_f), 3) && text_is(v.get(dn_f), &d)
         })?;
     }
@@ -3808,7 +3809,7 @@ fn view_selecting_column(file: &crate::Image, page_size: usize, table: &str, col
     let (rn_f, base_f, src_f, ctx_f) =
         (rf("RDB$RELATION_NAME")?, rf("RDB$BASE_FIELD")?, rf("RDB$FIELD_SOURCE")?, rf("RDB$VIEW_CONTEXT")?);
     let mut cands: Vec<(String, i64)> = Vec::new();
-    walk_rows(file, page_size, rf_rel, rf_descs, |v| {
+    walk_rows_named(file, page_size, rf_rel, rf_descs, base_f, column, |v| {
         if text_is(v.get(base_f), column) && text_is(v.get(src_f), &src) {
             if let (Some(Value::Text(r)), Some(Value::Int(c))) = (v.get(rn_f), v.get(ctx_f)) {
                 cands.push((r.trim_end().to_string(), *c));
@@ -3824,7 +3825,7 @@ fn view_selecting_column(file: &crate::Image, page_size: usize, table: &str, col
     let vf = |n: &str| sys_fid(file, page_size, "RDB$VIEW_RELATIONS", n).ok();
     let (vn_f, vrel_f, vctx_f) = (vf("RDB$VIEW_NAME")?, vf("RDB$RELATION_NAME")?, vf("RDB$VIEW_CONTEXT")?);
     let mut hit: Option<String> = None;
-    walk_rows(file, page_size, vr_rel, vr_descs, |v| {
+    walk_rows_named(file, page_size, vr_rel, vr_descs, vrel_f, table, |v| {
         if hit.is_some() || !text_is(v.get(vrel_f), table) {
             return;
         }
@@ -3860,7 +3861,7 @@ fn column_dependents(file: &crate::Image, page_size: usize, table: &str, column:
     ) else {
         return out;
     };
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, on_f, table, |v| {
         if !text_is(v.get(on_f), table) || !text_is(v.get(fld_f), column) {
             return;
         }
@@ -4008,14 +4009,14 @@ fn column_field_precision(file: &crate::Image, page_size: usize, table: &str, co
         return (0, 0);
     };
     let mut source = None;
-    walk_rows(file, page_size, 5, rf_descs, |v| {
+    walk_rows_named(file, page_size, 5, rf_descs, rel_f, table, |v| {
         if text_is(v.get(rel_f), table) && text_is(v.get(name_f), col) {
             source = text(v.get(src_f));
         }
     });
     let Some(source) = source else { return (0, 0) };
     let mut out = (0, 0);
-    walk_rows(file, page_size, 2, f_descs, |v| {
+    walk_rows_named(file, page_size, 2, f_descs, fn_f, &source, |v| {
         if text_is(v.get(fn_f), &source) {
             out = (int(v.get(sub_f)), int(v.get(prec_f)));
         }
@@ -4801,7 +4802,7 @@ fn column_identity_generator(
         fid("RDB$IDENTITY_TYPE")?,
     );
     let mut out = None;
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, rel_f, table, |v| {
         if out.is_none() && text_is(v.get(rel_f), table) && text_is(v.get(name_f), column) {
             if matches!(v.get(idt_f), Some(Value::Int(_))) {
                 if let Some(Value::Text(g)) = v.get(gen_f) {
@@ -4847,7 +4848,7 @@ fn column_dependent(file: &crate::Image, page_size: usize, table: &str, col: &st
     let fld_f = sys_fid(file, page_size, "RDB$DEPENDENCIES", "RDB$FIELD_NAME")?;
     let dn_f = sys_fid(file, page_size, "RDB$DEPENDENCIES", "RDB$DEPENDENT_NAME")?;
     let mut by: Option<String> = None;
-    walk_rows(file, page_size, dep_rel, descs, |v| {
+    walk_rows_named(file, page_size, dep_rel, descs, on_f, table, |v| {
         if by.is_none() && text_is(v.get(on_f), table) && text_is(v.get(fld_f), col) {
             if let Some(Value::Text(t)) = v.get(dn_f) {
                 by = Some(t.trim_end().to_string());
@@ -4904,7 +4905,7 @@ pub fn alter_column_rename(
     let ix_name_f = sys_fid(file, page_size, "RDB$INDICES", "RDB$INDEX_NAME")?;
     let ix_rel_f = sys_fid(file, page_size, "RDB$INDICES", "RDB$RELATION_NAME")?;
     let mut indices: Vec<String> = Vec::new();
-    walk_rows(file, page_size, ix_rel, ix_descs, |v| {
+    walk_rows_named(file, page_size, ix_rel, ix_descs, ix_rel_f, &table, |v| {
         if text_is(v.get(ix_rel_f), &table) {
             if let Some(n) = text(v.get(ix_name_f)) {
                 indices.push(n);
@@ -4918,7 +4919,7 @@ pub fn alter_column_rename(
     let seg_ix_f = sys_fid(file, page_size, "RDB$INDEX_SEGMENTS", "RDB$INDEX_NAME")?;
     let seg_fld_f = sys_fid(file, page_size, "RDB$INDEX_SEGMENTS", "RDB$FIELD_NAME")?;
     let mut over: Vec<String> = Vec::new();
-    walk_rows(file, page_size, seg_rel, seg_descs, |v| {
+    walk_rows_named(file, page_size, seg_rel, seg_descs, seg_fld_f, old, |v| {
         if text_is(v.get(seg_fld_f), old) {
             if let Some(ix) = text(v.get(seg_ix_f)).filter(|ix| indices.contains(ix)) {
                 over.push(ix);
@@ -4981,7 +4982,7 @@ pub fn alter_column_rename(
         let rc_type_f = sys_fid(file, page_size, "RDB$RELATION_CONSTRAINTS", "RDB$CONSTRAINT_TYPE")?;
         let rc_tab_f = sys_fid(file, page_size, "RDB$RELATION_CONSTRAINTS", "RDB$RELATION_NAME")?;
         let mut nn: Vec<String> = Vec::new();
-        walk_rows(file, page_size, rc_rel, rc_descs, |v| {
+        walk_rows_named(file, page_size, rc_rel, rc_descs, rc_tab_f, &table, |v| {
             if text_is(v.get(rc_tab_f), &table) && text_is(v.get(rc_type_f), "NOT NULL") {
                 if let Some(n) = text(v.get(rc_name_f)) {
                     nn.push(n);
@@ -5018,7 +5019,7 @@ fn generator_incr_init(file: &crate::Image, page_size: usize, name: &str) -> Opt
         fid("RDB$INITIAL_VALUE")?,
     );
     let mut out = None;
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, name_f, name, |v| {
         if out.is_none() && text_eq(v.get(name_f), name) {
             let geti = |f: usize| match v.get(f) {
                 Some(Value::Int(i)) => *i,
@@ -5144,19 +5145,19 @@ pub fn alter_column_drop_identity(
     // drop the generator, its security class and its privilege rows
     let gname_f = sys_fid(file, page_size, "RDB$GENERATORS", "RDB$GENERATOR_NAME")?;
     let g = gen.clone();
-    delete_catalog_rows(file, page_size, "RDB$GENERATORS", move |v| {
+    delete_catalog_named(file, page_size, "RDB$GENERATORS", gname_f, &g.to_string(), move |v| {
         text_eq(v.get(gname_f), &g)
     })?;
     if let Some(class) = class {
         let cls_f = sys_fid(file, page_size, "RDB$SECURITY_CLASSES", "RDB$SECURITY_CLASS")?;
-        delete_catalog_rows(file, page_size, "RDB$SECURITY_CLASSES", move |v| {
+        delete_catalog_named(file, page_size, "RDB$SECURITY_CLASSES", cls_f, &class.to_string(), move |v| {
             text_eq(v.get(cls_f), &class)
         })?;
     }
     let rn_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$RELATION_NAME")?;
     let ot_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$OBJECT_TYPE")?;
     let g2 = gen.clone();
-    delete_catalog_rows(file, page_size, "RDB$USER_PRIVILEGES", move |v| {
+    delete_catalog_named(file, page_size, "RDB$USER_PRIVILEGES", rn_f, &g2.to_string(), move |v| {
         text_eq(v.get(rn_f), &g2) && matches!(v.get(ot_f), Some(Value::Int(14)))
     })?;
     update_relation_runtime(file, page_size, &table)?;
@@ -5558,7 +5559,7 @@ pub fn alter_table_drop_not_null(
     let nn_type_f = sys_fid(file, page_size, "RDB$RELATION_CONSTRAINTS", "RDB$CONSTRAINT_TYPE")?;
     let nn_tab_f = sys_fid(file, page_size, "RDB$RELATION_CONSTRAINTS", "RDB$RELATION_NAME")?;
     let mut mine: Vec<String> = Vec::new();
-    walk_rows(file, page_size, nn_rel, nn_descs, |v| {
+    walk_rows_named(file, page_size, nn_rel, nn_descs, nn_tab_f, &table, |v| {
         if text_is(v.get(nn_tab_f), &table) && text_is(v.get(nn_type_f), "NOT NULL") {
             if let Some(n) = text(v.get(nn_name_f)) {
                 mine.push(n);
@@ -6908,7 +6909,7 @@ fn drop_view_rows(file: &mut crate::Image, page_size: usize, name: &str, check_d
     {
         let fid = sys_fid(file, page_size, "RDB$RELATION_FIELDS", "RDB$RELATION_NAME")?;
         let n = name.clone();
-        delete_catalog_rows(file, page_size, "RDB$RELATION_FIELDS", move |v| text_is(v.get(fid), &n))?;
+        delete_catalog_named(file, page_size, "RDB$RELATION_FIELDS", fid, &n.to_string(), move |v| text_is(v.get(fid), &n))?;
     }
     {
         let fid = sys_fid(file, page_size, "RDB$FIELDS", "RDB$FIELD_NAME")?;
@@ -6918,7 +6919,7 @@ fn drop_view_rows(file: &mut crate::Image, page_size: usize, name: &str, check_d
     {
         let fid = sys_fid(file, page_size, "RDB$VIEW_RELATIONS", "RDB$VIEW_NAME")?;
         let n = name.clone();
-        delete_catalog_rows(file, page_size, "RDB$VIEW_RELATIONS", move |v| text_is(v.get(fid), &n))?;
+        delete_catalog_named(file, page_size, "RDB$VIEW_RELATIONS", fid, &n.to_string(), move |v| text_is(v.get(fid), &n))?;
     }
     // a real DROP (and RECREATE) takes the view's own triggers; an ALTER
     // keeps the relation and them (measured: V1_BI still fires after
@@ -6948,17 +6949,17 @@ fn drop_view_rows(file: &mut crate::Image, page_size: usize, name: &str, check_d
     {
         let fid = sys_fid(file, page_size, "RDB$RELATIONS", "RDB$RELATION_NAME")?;
         let n = name.clone();
-        delete_catalog_rows(file, page_size, "RDB$RELATIONS", move |v| text_is(v.get(fid), &n))?;
+        delete_catalog_named(file, page_size, "RDB$RELATIONS", fid, &n.to_string(), move |v| text_is(v.get(fid), &n))?;
     }
     if let Some(class) = security_class.filter(|_| !keeping()) {
         let fid = sys_fid(file, page_size, "RDB$SECURITY_CLASSES", "RDB$SECURITY_CLASS")?;
-        delete_catalog_rows(file, page_size, "RDB$SECURITY_CLASSES", move |v| text_eq(v.get(fid), &class))?;
+        delete_catalog_named(file, page_size, "RDB$SECURITY_CLASSES", fid, &class.to_string(), move |v| text_eq(v.get(fid), &class))?;
     }
     if !keeping() {
         let rel_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$RELATION_NAME")?;
         let obj_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$OBJECT_TYPE")?;
         let n = name.clone();
-        delete_catalog_rows(file, page_size, "RDB$USER_PRIVILEGES", move |v| text_is(v.get(rel_f), &n) && int_eq(v.get(obj_f), 0))?;
+        delete_catalog_named(file, page_size, "RDB$USER_PRIVILEGES", rel_f, &n.to_string(), move |v| text_is(v.get(rel_f), &n) && int_eq(v.get(obj_f), 0))?;
     }
     delete_grants_to(file, page_size, &name, 1)?;
     advance_oldest_transactions(file, page_size)
@@ -6975,7 +6976,7 @@ fn relation_dbkey_length(file: &crate::Image, page_size: usize, name: &str) -> i
     };
     let Some((_, descs)) = formats.iter().max_by_key(|(n, _)| *n) else { return 8 };
     let mut length = 8;
-    walk_rows(file, page_size, 6, descs, |v| {
+    walk_rows_named(file, page_size, 6, descs, name_f, name, |v| {
         if let (true, Some(Value::Int(n))) = (text_is(v.get(name_f), name), v.get(len_f)) {
             length = *n;
         }
@@ -6991,7 +6992,7 @@ pub fn is_view(file: &crate::Image, page_size: usize, name: &str) -> bool {
     let fid = |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
     let (Some(name_f), Some(blr_f)) = (fid("RDB$RELATION_NAME"), fid("RDB$VIEW_BLR")) else { return false };
     let mut view = false;
-    walk_rows(file, page_size, 6, descs, |v| {
+    walk_rows_named(file, page_size, 6, descs, name_f, name, |v| {
         if text_is(v.get(name_f), name) && matches!(v.get(blr_f), Some(Value::Blob(..))) {
             view = true;
         }
@@ -7008,7 +7009,7 @@ pub fn relation_field_source(file: &crate::Image, page_size: usize, relation: &s
     let fid = |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
     let (rel_f, fld_f, src_f) = (fid("RDB$RELATION_NAME")?, fid("RDB$FIELD_NAME")?, fid("RDB$FIELD_SOURCE")?);
     let mut out = None;
-    walk_rows(file, page_size, 5, descs, |v| {
+    walk_rows_named(file, page_size, 5, descs, rel_f, relation, |v| {
         if out.is_none() && text_is(v.get(rel_f), relation) && text_is(v.get(fld_f), field) {
             if let Some(Value::Text(t)) = v.get(src_f) {
                 out = Some(t.trim_end().to_string());
@@ -7030,7 +7031,7 @@ pub fn procedure_output_source(file: &crate::Image, page_size: usize, procedure:
     let pkg_f = fid("RDB$PACKAGE_NAME")?;
     let rel = crate::resolve_relation(file, page_size, "RDB$PROCEDURE_PARAMETERS")?;
     let mut out = None;
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, name_f, member, |v| {
         let of_package = match package {
             Some(p) => text_is(v.get(pkg_f), p),
             None => !matches!(v.get(pkg_f), Some(Value::Text(_))),
@@ -7064,7 +7065,7 @@ pub fn source_column(
         (fid("RDB$FIELD_NAME")?, fid("RDB$FIELD_PRECISION")?, fid("RDB$SEGMENT_LENGTH")?, fid("RDB$COMPUTED_BLR")?);
     let sub_f = fid("RDB$FIELD_SUB_TYPE")?;
     let mut row: Option<(Option<i16>, Option<u16>, bool, bool)> = None;
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, name_f, &source, |v| {
         if row.is_none() && text_eq(v.get(name_f), &source) {
             let int = |f: usize| match v.get(f) {
                 Some(Value::Int(i)) => Some(*i),
@@ -7707,7 +7708,7 @@ pub fn trigger_info(file: &crate::Image, page_size: usize, name: &str) -> Option
         fid("RDB$TRIGGER_INACTIVE")?,
     );
     let mut out = None;
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, name_f, &want, |v| {
         if out.is_none() && text_eq(v.get(name_f), &want) {
             let geti = |f: usize| match v.get(f) {
                 Some(Value::Int(i)) => *i,
@@ -7795,13 +7796,13 @@ pub fn drop_trigger(file: &mut crate::Image, page_size: usize, name: &str) -> Re
     {
         let fid = sys_fid(file, page_size, "RDB$TRIGGERS", "RDB$TRIGGER_NAME")?;
         let n = want.clone();
-        delete_catalog_rows(file, page_size, "RDB$TRIGGERS", move |v| text_eq(v.get(fid), &n))?;
+        delete_catalog_named(file, page_size, "RDB$TRIGGERS", fid, &n.to_string(), move |v| text_eq(v.get(fid), &n))?;
     }
     if crate::resolve_relation(file, page_size, "RDB$DEPENDENCIES").is_some() {
         let dn_f = sys_fid(file, page_size, "RDB$DEPENDENCIES", "RDB$DEPENDENT_NAME")?;
         let dt_f = sys_fid(file, page_size, "RDB$DEPENDENCIES", "RDB$DEPENDENT_TYPE")?;
         let n = want.clone();
-        delete_catalog_rows(file, page_size, "RDB$DEPENDENCIES", move |v| {
+        delete_catalog_named(file, page_size, "RDB$DEPENDENCIES", dn_f, &n.to_string(), move |v| {
             text_eq(v.get(dn_f), &n) && int_eq(v.get(dt_f), 2)
         })?;
     }
@@ -7943,7 +7944,7 @@ pub fn alter_table_drop_constraint(
                 .ok_or_else(|| format!("constraint {} has no column", cname))?;
             patch_rf_null_flag(file, page_size, &name, &column, None)?;
             let cn_fid = sys_fid(file, page_size, "RDB$CHECK_CONSTRAINTS", "RDB$CONSTRAINT_NAME")?;
-            delete_catalog_rows(file, page_size, "RDB$CHECK_CONSTRAINTS", |v| {
+            delete_catalog_named(file, page_size, "RDB$CHECK_CONSTRAINTS", cn_fid, &cname.to_string(), |v| {
                 text_is(v.get(cn_fid), &cname)
             })?;
             refresh_runtime(file, page_size, &name)?;
@@ -7960,7 +7961,7 @@ pub fn alter_table_drop_constraint(
         }
         "FOREIGN KEY" => {
             let cn_fid = sys_fid(file, page_size, "RDB$REF_CONSTRAINTS", "RDB$CONSTRAINT_NAME")?;
-            delete_catalog_rows(file, page_size, "RDB$REF_CONSTRAINTS", |v| {
+            delete_catalog_named(file, page_size, "RDB$REF_CONSTRAINTS", cn_fid, &cname.to_string(), |v| {
                 text_is(v.get(cn_fid), &cname)
             })?;
             // A REFERENTIAL-ACTION TRIGGER GOES WITH ITS CONSTRAINT.
@@ -7979,7 +7980,7 @@ pub fn alter_table_drop_constraint(
                 .filter_map(|t| trigger_relation_name(file, page_size, t))
                 .collect();
             let cc_fid = sys_fid(file, page_size, "RDB$CHECK_CONSTRAINTS", "RDB$CONSTRAINT_NAME")?;
-            delete_catalog_rows(file, page_size, "RDB$CHECK_CONSTRAINTS", |v| {
+            delete_catalog_named(file, page_size, "RDB$CHECK_CONSTRAINTS", cc_fid, &cname.to_string(), |v| {
                 text_is(v.get(cc_fid), &cname)
             })?;
             let tn_fid = sys_fid(file, page_size, "RDB$TRIGGERS", "RDB$TRIGGER_NAME")?;
@@ -7990,7 +7991,7 @@ pub fn alter_table_drop_constraint(
                     let t = t.clone();
                     move |v| text_is(v.get(tn_fid), &t)
                 })?;
-                delete_catalog_rows(file, page_size, "RDB$DEPENDENCIES", move |v| {
+                delete_catalog_named(file, page_size, "RDB$DEPENDENCIES", dn_fid, &t.to_string(), move |v| {
                     text_is(v.get(dn_fid), &t)
                 })?;
             }
@@ -8009,7 +8010,7 @@ pub fn alter_table_drop_constraint(
             // condition stops enforcing (probed)
             let tnames = check_constraint_trigger_names(file, page_size, &cname);
             let cn_fid = sys_fid(file, page_size, "RDB$CHECK_CONSTRAINTS", "RDB$CONSTRAINT_NAME")?;
-            delete_catalog_rows(file, page_size, "RDB$CHECK_CONSTRAINTS", |v| {
+            delete_catalog_named(file, page_size, "RDB$CHECK_CONSTRAINTS", cn_fid, &cname.to_string(), |v| {
                 text_is(v.get(cn_fid), &cname)
             })?;
             let tn_fid = sys_fid(file, page_size, "RDB$TRIGGERS", "RDB$TRIGGER_NAME")?;
@@ -8020,7 +8021,7 @@ pub fn alter_table_drop_constraint(
                     let t = t.clone();
                     move |v| text_is(v.get(tn_fid), &t)
                 })?;
-                delete_catalog_rows(file, page_size, "RDB$DEPENDENCIES", move |v| {
+                delete_catalog_named(file, page_size, "RDB$DEPENDENCIES", dn_fid, &t.to_string(), move |v| {
                     text_is(v.get(dn_fid), &t)
                 })?;
             }
@@ -8029,7 +8030,7 @@ pub fn alter_table_drop_constraint(
         other => return Err(format!("cannot drop a {} constraint", other)),
     }
     let rc_name = sys_fid(file, page_size, "RDB$RELATION_CONSTRAINTS", "RDB$CONSTRAINT_NAME")?;
-    delete_catalog_rows(file, page_size, "RDB$RELATION_CONSTRAINTS", |v| {
+    delete_catalog_named(file, page_size, "RDB$RELATION_CONSTRAINTS", rc_name, &cname.to_string(), |v| {
         text_is(v.get(rc_name), &cname)
     })?;
     advance_oldest_transactions(file, page_size)?;
@@ -8070,7 +8071,7 @@ pub fn drop_index(file: &mut crate::Image, page_size: usize, index_name: &str) -
         let dn_f = sys_fid(file, page_size, "RDB$DEPENDENCIES", "RDB$DEPENDENT_NAME")?;
         let dt_f = sys_fid(file, page_size, "RDB$DEPENDENCIES", "RDB$DEPENDENT_TYPE")?;
         let w = want.clone();
-        delete_catalog_rows(file, page_size, "RDB$DEPENDENCIES", move |v| text_is(v.get(dn_f), &w) && int_eq(v.get(dt_f), 6))?;
+        delete_catalog_named(file, page_size, "RDB$DEPENDENCIES", dn_f, &w.to_string(), move |v| text_is(v.get(dn_f), &w) && int_eq(v.get(dt_f), 6))?;
     }
     advance_oldest_transactions(file, page_size)?;
     Ok(())
@@ -8596,7 +8597,7 @@ pub fn index_sources(file: &crate::Image, page_size: usize, index_name: &str) ->
         (fid("RDB$CONDITION_BLR")?, fid("RDB$CONDITION_SOURCE")?),
     ];
     let mut out = None;
-    walk_rows(file, page_size, 4, descs, |v| {
+    walk_rows_named(file, page_size, 4, descs, name, index_name, |v| {
         if !text_is(v.get(name), index_name) {
             return;
         }
@@ -9020,7 +9021,7 @@ fn table_pk_referenced_by_fk(file: &crate::Image, page_size: usize, table: &str)
     let (Some(cn_f), Some(ct_f), Some(rn_f)) = (fid("RDB$CONSTRAINT_NAME"), fid("RDB$CONSTRAINT_TYPE"), fid("RDB$RELATION_NAME")) else { return false };
     // this table's PRIMARY KEY / UNIQUE constraint names
     let mut uniques: Vec<String> = Vec::new();
-    walk_rows(file, page_size, crel, cdescs, |v| {
+    walk_rows_named(file, page_size, crel, cdescs, rn_f, table, |v| {
         if text_is(v.get(rn_f), table) {
             let ct = match v.get(ct_f) { Some(Value::Text(t)) => t.trim_end().to_string(), _ => String::new() };
             if ct == "PRIMARY KEY" || ct == "UNIQUE" {
@@ -9035,7 +9036,7 @@ fn table_pk_referenced_by_fk(file: &crate::Image, page_size: usize, table: &str)
     uniques.iter().any(|uq| {
         if let Some(fk) = foreign_key_referencing(file, page_size, uq) {
             let mut on_other = false;
-            walk_rows(file, page_size, crel, cdescs, |v| {
+            walk_rows_named(file, page_size, crel, cdescs, cn_f, &fk, |v| {
                 if text_is(v.get(cn_f), &fk) && !text_is(v.get(rn_f), table) {
                     on_other = true;
                 }
@@ -9058,7 +9059,7 @@ pub fn relation_type_of(file: &crate::Image, page_size: usize, name: &str) -> Op
     let (name_f, type_f) = (fid("RDB$RELATION_NAME")?, fid("RDB$RELATION_TYPE")?);
     let want = name.trim();
     let mut out = None;
-    walk_rows(file, page_size, 6, descs, |v| {
+    walk_rows_named(file, page_size, 6, descs, name_f, want, |v| {
         if out.is_none() && text_is(v.get(name_f), want) {
             out = Some(match v.get(type_f) {
                 Some(Value::Int(t)) => *t,
@@ -9106,7 +9107,7 @@ fn relation_dependents(file: &crate::Image, page_size: usize, name: &str, is_vie
     ) {
         if let Some((_, vdescs)) = vfmts.iter().max_by_key(|(n, _)| *n) {
             if let Ok(vreln_f) = sys_fid(file, page_size, "RDB$VIEW_RELATIONS", "RDB$RELATION_NAME") {
-                walk_rows(file, page_size, vrel, vdescs, |v| {
+                walk_rows_named(file, page_size, vrel, vdescs, vreln_f, name, |v| {
                     if text_is(v.get(vreln_f), name) {
                         view_rows += 1;
                     }
@@ -9133,7 +9134,7 @@ fn relation_dependents(file: &crate::Image, page_size: usize, name: &str, is_vie
     );
     let own_type = if is_view { 1 } else { 0 };
     let mut seen: Vec<(String, i64)> = Vec::new();
-    walk_rows(file, page_size, drel, ddescs, |v| {
+    walk_rows_named(file, page_size, drel, ddescs, don_f, name, |v| {
         if !text_is(v.get(don_f), name) || !int_eq(v.get(dot_f), own_type) {
             return;
         }
@@ -9166,7 +9167,7 @@ fn relation_field_sources(file: &crate::Image, page_size: usize, name: &str) -> 
     let cols = relation_columns(file, page_size, "RDB$RELATION_FIELDS");
     let fid = |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
     let (Some(rn_f), Some(src_f)) = (fid("RDB$RELATION_NAME"), fid("RDB$FIELD_SOURCE")) else { return out };
-    walk_rows(file, page_size, 5, descs, |v| {
+    walk_rows_named(file, page_size, 5, descs, rn_f, name, |v| {
         if text_is(v.get(rn_f), name) {
             if let Some(Value::Text(t)) = v.get(src_f) {
                 out.push(t.trim_end().to_string());
@@ -9215,7 +9216,7 @@ fn plain_procedure_exists(file: &crate::Image, page_size: usize, name: &str) -> 
     let Some(name_f) = fid("RDB$PROCEDURE_NAME") else { return false };
     let pkg_f = fid("RDB$PACKAGE_NAME");
     let mut found = false;
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, name_f, name, |v| {
         if text_is(v.get(name_f), name) && pkg_f.map_or(true, |i| matches!(v.get(i), None | Some(Value::Null))) {
             found = true;
         }
@@ -9248,7 +9249,7 @@ fn object_dependents(file: &crate::Image, page_size: usize, name: &str, on_type:
     ) else { return 0 };
     let pkg_f = fid("RDB$PACKAGE_NAME");
     let mut seen: Vec<(String, i64)> = Vec::new();
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, don_f, name, |v| {
         if !text_is(v.get(don_f), name) || !int_eq(v.get(dot_f), on_type) {
             return;
         }
@@ -9282,7 +9283,7 @@ pub fn dropped_param_dependents(file: &crate::Image, page_size: usize, proc: &st
     let pkg_f = fid("RDB$PACKAGE_NAME");
     // (parameter, its distinct dependents) in encounter order
     let mut found: Vec<(String, Vec<String>)> = Vec::new();
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, don_f, proc, |v| {
         if !text_is(v.get(don_f), proc) || !int_eq(v.get(dot_f), 5) {
             return;
         }
@@ -9352,7 +9353,7 @@ fn delete_relation_triggers_where(
         let rn_f = sys_fid(file, page_size, "RDB$TRIGGERS", "RDB$RELATION_NAME")?;
         let n = name.to_string();
         let t = triggers.clone();
-        delete_catalog_rows(file, page_size, "RDB$TRIGGERS", move |v| {
+        delete_catalog_named(file, page_size, "RDB$TRIGGERS", rn_f, &n.to_string(), move |v| {
             text_is(v.get(rn_f), &n) && t.iter().any(|x| text_is(v.get(tn_f), x))
         })?;
     }
@@ -9462,12 +9463,12 @@ fn deferred_drop_index(
     let values = decode_record(&image, &ix_descs);
     maintain_indexes(file, page_size, 4, recno, &values, &ix_descs)?;
     let seg_fid = sys_fid(file, page_size, "RDB$INDEX_SEGMENTS", "RDB$INDEX_NAME")?;
-    delete_catalog_rows(file, page_size, "RDB$INDEX_SEGMENTS", |v| {
+    delete_catalog_named(file, page_size, "RDB$INDEX_SEGMENTS", seg_fid, &want.to_string(), |v| {
         text_is(v.get(seg_fid), &want)
     })?;
     let dn_f = sys_fid(file, page_size, "RDB$DEPENDENCIES", "RDB$DEPENDENT_NAME")?;
     let dt_f = sys_fid(file, page_size, "RDB$DEPENDENCIES", "RDB$DEPENDENT_TYPE")?;
-    delete_catalog_rows(file, page_size, "RDB$DEPENDENCIES", |v| {
+    delete_catalog_named(file, page_size, "RDB$DEPENDENCIES", dn_f, &want.to_string(), |v| {
         text_is(v.get(dn_f), &want) && (int_eq(v.get(dt_f), 6) || int_eq(v.get(dt_f), 37))
     })?;
     // the index-root slot: irt_drop, flags cleared, root page kept
@@ -10333,8 +10334,9 @@ fn used_numeric_suffixes(
         .map(|c| c.field_id as usize)
         .ok_or_else(|| format!("no {} column", col))?;
     let mut used = std::collections::HashSet::new();
-    walk_rows(file, page_size, rel, descs, |values| {
-        if let Some(Value::Text(t)) = values.get(fid) {
+    let desc = descs.get(fid).ok_or("no such column")?;
+    walk_images(file, page_size, rel, |image| {
+        if let Value::Text(t) = crate::format::decode_field(image, desc, fid) {
             let t = t.trim_end();
             for prefix in prefixes {
                 if let Some(num) =
@@ -11290,17 +11292,47 @@ fn delete_catalog_rows(
     rel_name: &str,
     pred: impl Fn(&[Value]) -> bool,
 ) -> Result<usize, String> {
+    delete_catalog_keyed(file, page_size, rel_name, None, pred)
+}
+
+/// [delete_catalog_rows] of rows whose column `at` holds `name`: `pred` is
+/// asked of no other.
+fn delete_catalog_named(
+    file: &mut crate::Image,
+    page_size: usize,
+    rel_name: &str,
+    at: usize,
+    name: &str,
+    pred: impl Fn(&[Value]) -> bool,
+) -> Result<usize, String> {
+    delete_catalog_keyed(file, page_size, rel_name, Some((at, name)), pred)
+}
+
+fn delete_catalog_keyed(
+    file: &mut crate::Image,
+    page_size: usize,
+    rel_name: &str,
+    key: Option<(usize, &str)>,
+    pred: impl Fn(&[Value]) -> bool,
+) -> Result<usize, String> {
     let rel = crate::resolve_relation(file, page_size, rel_name)
         .ok_or_else(|| format!("no {} relation", rel_name))?;
     let formats = system_relation_formats(file, page_size, rel_name)
         .ok_or("no computed system format")?;
     let (_, descs) = formats.iter().max_by_key(|(n, _)| *n).ok_or("empty format")?;
     let mut targets: Vec<(u32, u16)> = Vec::new();
-    walk_rows_at(file, page_size, rel, descs, |page, slot, values| {
-        if pred(values) {
-            targets.push((page, slot));
+    let names = [key.map_or("", |k| k.1)];
+    let key = key.map(|(at, _)| crate::names::NameKey::of(descs, at, &names));
+    let tips = crate::tra::TipChain::read(file, page_size);
+    for dp_no in relation_data_pages(file, page_size, rel) {
+        let Some(dp) = crate::page_at(file, page_size, dp_no).and_then(DataPage::decode) else { continue };
+        for r in dp.records() {
+            let Some(image) = crate::data::catalog_image(file, page_size, &r, tips.as_ref()) else { continue };
+            if key.as_ref().is_none_or(|k| k.may_be(&image)) && pred(&decode_names(&image, descs)) {
+                targets.push((dp_no, r.slot));
+            }
         }
-    });
+    }
     if targets.is_empty() {
         return Ok(0);
     }
@@ -11453,7 +11485,7 @@ pub fn drop_table(file: &mut crate::Image, page_size: usize, name: &str) -> Resu
                 let t = t.clone();
                 move |v| text_is(v.get(tn_fid), &t)
             })?;
-            delete_catalog_rows(file, page_size, "RDB$DEPENDENCIES", move |v| {
+            delete_catalog_named(file, page_size, "RDB$DEPENDENCIES", dn_fid, &t.to_string(), move |v| {
                 text_is(v.get(dn_fid), &t)
             })?;
         }
@@ -11973,7 +12005,7 @@ fn relation_type(file: &crate::Image, page_size: usize, name: &str) -> Option<i6
     let name_f = sys_fid(file, page_size, "RDB$RELATIONS", "RDB$RELATION_NAME").ok()?;
     let type_f = sys_fid(file, page_size, "RDB$RELATIONS", "RDB$RELATION_TYPE").ok()?;
     let mut out = None;
-    walk_rows(file, page_size, 6, descs, |v| {
+    walk_rows_named(file, page_size, 6, descs, name_f, name, |v| {
         if text_is(v.get(name_f), name) {
             if let Some(Value::Int(n)) = v.get(type_f) {
                 out = Some(*n);
@@ -13641,7 +13673,7 @@ fn delete_grants_to(file: &mut crate::Image, page_size: usize, name: &str, user_
     let formats = system_relation_formats(file, page_size, "RDB$USER_PRIVILEGES").ok_or("no format")?;
     let (_, descs) = formats.iter().max_by_key(|(n, _)| *n).ok_or("no format")?;
     let rel = crate::resolve_relation(file, page_size, "RDB$USER_PRIVILEGES").ok_or("no RDB$USER_PRIVILEGES")?;
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, user_f, name, |v| {
         if let (true, Some(Value::Text(o)), Some(Value::Int(k))) = (theirs(v), v.get(on_f), v.get(kind_f)) {
             let o = (*k, o.trim_end().to_string());
             if !on.contains(&o) {
@@ -13652,7 +13684,7 @@ fn delete_grants_to(file: &mut crate::Image, page_size: usize, name: &str, user_
     if on.is_empty() {
         return Ok(());
     }
-    delete_catalog_rows(file, page_size, "RDB$USER_PRIVILEGES", theirs)?;
+    delete_catalog_named(file, page_size, "RDB$USER_PRIVILEGES", user_f, name, theirs)?;
     // ...and out of the access lists: the next object of the name would
     // have had its rights
     for (kind, object) in on {
@@ -13982,7 +14014,7 @@ fn recompute_relation_acl(
         if !granted.contains(field.as_str()) {
             let cls_f = sys_fid(file, page_size, "RDB$SECURITY_CLASSES", "RDB$SECURITY_CLASS")?;
             let c = fclass.clone();
-            delete_catalog_rows(file, page_size, "RDB$SECURITY_CLASSES", move |v| {
+            delete_catalog_named(file, page_size, "RDB$SECURITY_CLASSES", cls_f, &c.to_string(), move |v| {
                 text_eq(v.get(cls_f), &c)
             })?;
             set_field_security_class(file, page_size, table, &field, None)?;
@@ -14169,7 +14201,7 @@ fn sys_text_of(file: &crate::Image, page_size: usize, rel_name: &str, key_col: &
     let fid = |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
     let (k_f, c_f) = (fid(key_col)?, fid(col)?);
     let mut out = None;
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, k_f, key, |v| {
         if out.is_none() && text_eq(v.get(k_f), key) {
             if let Some(Value::Text(t)) = v.get(c_f) {
                 out = Some(t.trim_end().to_string());
@@ -14450,7 +14482,7 @@ pub fn store_dependencies_deferred(file: &mut crate::Image, page_size: usize, ki
                 let (_, descs) = formats.iter().max_by_key(|(n, _)| *n).ok_or("no format")?;
                 let rel = crate::resolve_relation(file, page_size, relation).ok_or("no routine relation")?;
                 let mut ids = Vec::new();
-                walk_rows(file, page_size, rel, descs, |v| {
+                walk_rows_named(file, page_size, rel, descs, pkg_f, name, |v| {
                     if let (true, Some(Value::Blob(r, n))) = (text_eq(v.get(pkg_f), name), v.get(blr_f)) {
                         ids.push((*r, *n));
                     }
@@ -14652,7 +14684,7 @@ pub fn store_dependencies_deferred(file: &mut crate::Image, page_size: usize, ki
         let dn_f = sys_fid(file, page_size, "RDB$DEPENDENCIES", "RDB$DEPENDENT_NAME")?;
         let dt_f = sys_fid(file, page_size, "RDB$DEPENDENCIES", "RDB$DEPENDENT_TYPE")?;
         let want = name.to_string();
-        delete_catalog_rows(file, page_size, "RDB$DEPENDENCIES", move |v| text_eq(v.get(dn_f), &want) && int_eq(v.get(dt_f), kind))?;
+        delete_catalog_named(file, page_size, "RDB$DEPENDENCIES", dn_f, &want.to_string(), move |v| text_eq(v.get(dn_f), &want) && int_eq(v.get(dt_f), kind))?;
     }
     let drel = crate::resolve_relation(file, page_size, "RDB$DEPENDENCIES").ok_or("no RDB$DEPENDENCIES relation")?;
     for (on, otype, field) in &seen {
@@ -14704,7 +14736,7 @@ fn procedure_param_name(file: &crate::Image, page_size: usize, proc: &str, ptype
     let (package, proc) = proc.split_once('\0').map_or((None, proc), |(p, n)| (Some(p), n));
     let pkg_f = fid("RDB$PACKAGE_NAME")?;
     let mut out = None;
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, p_f, proc, |v| {
         let of_package = match package {
             Some(p) => text_eq(v.get(pkg_f), p),
             None => !matches!(v.get(pkg_f), Some(Value::Text(_))),
@@ -14721,6 +14753,10 @@ fn procedure_param_name(file: &crate::Image, page_size: usize, proc: &str, ptype
 /// The user collations over UTF8 this server can key ([crate::icucoll]),
 /// from RDB$COLLATIONS.
 pub fn user_collations(file: &crate::Image, page_size: usize) -> Vec<crate::coll::UserCollation> {
+    crate::memo::memo(file, "ddl::user_collations", "", || user_collations_read(file, page_size))
+}
+
+fn user_collations_read(file: &crate::Image, page_size: usize) -> Vec<crate::coll::UserCollation> {
     let mut out = Vec::new();
     let Some(rel) = crate::resolve_relation(file, page_size, "RDB$COLLATIONS") else { return out };
     let Some(formats) = system_relation_formats(file, page_size, "RDB$COLLATIONS") else { return out };
@@ -14791,7 +14827,7 @@ fn view_context_relations(file: &crate::Image, page_size: usize, view: &str) -> 
         return out;
     };
     let (type_f, pkg_f) = (fid("RDB$CONTEXT_TYPE"), fid("RDB$PACKAGE_NAME"));
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, v_f, view, |v| {
         if text_eq(v.get(v_f), view) {
             if let (Some(Value::Text(r)), Some(Value::Int(c))) = (v.get(r_f), v.get(c_f)) {
                 let name = match pkg_f.and_then(|i| v.get(i)) {
@@ -14821,13 +14857,13 @@ pub fn store_view_dependencies(file: &mut crate::Image, page_size: usize, view: 
     let formats = system_relation_formats(file, page_size, "RDB$FIELDS").ok_or("no format")?;
     let (_, descs) = formats.iter().max_by_key(|(n, _)| *n).ok_or("no format")?;
     let mut own = Vec::new();
-    walk_rows(file, page_size, rel, descs, |v| {
-        if let (Some(Value::Text(n)), Some(Value::Blob(..))) = (v.get(names), v.get(computed)) {
-            if sources.iter().any(|s| s == n.trim_end()) {
-                own.push(n.trim_end().to_string());
+    for source in &sources {
+        walk_rows_named(file, page_size, rel, descs, names, source, |v| {
+            if text_is(v.get(names), source) && matches!(v.get(computed), Some(Value::Blob(..))) && !own.contains(source) {
+                own.push(source.clone());
             }
-        }
-    });
+        });
+    }
     let bases: Vec<String> = view_base_sources(file, page_size, view);
     for domain in own.iter().filter(|d| !bases.contains(d)) {
         store_dependencies_deferred(file, page_size, 3, domain)?;
@@ -14862,7 +14898,7 @@ fn view_base_fields(file: &crate::Image, page_size: usize, view: &str) -> Vec<(i
     let (Some(r_f), Some(b_f), Some(c_f)) = (fid("RDB$RELATION_NAME"), fid("RDB$BASE_FIELD"), fid("RDB$VIEW_CONTEXT")) else {
         return out;
     };
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, r_f, view, |v| {
         if text_eq(v.get(r_f), view) {
             if let (Some(Value::Text(b)), Some(Value::Int(c))) = (v.get(b_f), v.get(c_f)) {
                 let b = b.trim_end();
@@ -15285,7 +15321,7 @@ pub fn role_named(file: &crate::Image, page_size: usize, name: &str) -> bool {
         return false;
     };
     let mut hit = false;
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, n_f, name, |v| {
         if text_is(v.get(n_f), name) {
             hit = true;
         }
@@ -15306,7 +15342,7 @@ fn procedure_owner_class(file: &crate::Image, page_size: usize, proc: &str) -> O
         fid("RDB$SECURITY_CLASS")?,
     );
     let mut out = None;
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, name_f, proc, |v| {
         if out.is_none() && text_eq(v.get(name_f), proc) {
             let own = match v.get(own_f) {
                 Some(Value::Text(t)) => t.trim_end().to_string(),
@@ -15421,7 +15457,7 @@ fn function_owner_class(file: &crate::Image, page_size: usize, func: &str) -> Op
     );
     let pkg_f = fid("RDB$PACKAGE_NAME");
     let mut out = None;
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, name_f, func, |v| {
         let standalone = pkg_f.map_or(true, |f| matches!(v.get(f), None | Some(Value::Null)));
         if out.is_none() && standalone && text_eq(v.get(name_f), func) {
             let own = match v.get(own_f) {
@@ -15559,7 +15595,7 @@ fn generator_owner_class(file: &crate::Image, page_size: usize, seq: &str) -> Op
         fid("RDB$SECURITY_CLASS")?,
     );
     let mut out = None;
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, name_f, seq, |v| {
         if out.is_none() && text_eq(v.get(name_f), seq) {
             let own = match v.get(own_f) {
                 Some(Value::Text(t)) => t.trim_end().to_string(),
@@ -15613,7 +15649,7 @@ fn exception_owner_class(file: &crate::Image, page_size: usize, exc: &str) -> Op
         fid("RDB$SECURITY_CLASS")?,
     );
     let mut out = None;
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, name_f, exc, |v| {
         if out.is_none() && text_eq(v.get(name_f), exc) {
             let own = match v.get(own_f) {
                 Some(Value::Text(t)) => t.trim_end().to_string(),
@@ -15664,7 +15700,7 @@ fn role_owner_class(file: &crate::Image, page_size: usize, role: &str) -> Option
         fid("RDB$SECURITY_CLASS")?,
     );
     let mut out = None;
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, name_f, role, |v| {
         if out.is_none() && text_eq(v.get(name_f), role) {
             let own = match v.get(own_f) {
                 Some(Value::Text(t)) => t.trim_end().to_string(),
@@ -15704,7 +15740,7 @@ fn recompute_role_acl(file: &mut crate::Image, page_size: usize, role: &str) -> 
                 fid("RDB$OBJECT_TYPE"),
                 fid("RDB$GRANT_OPTION"),
             ) {
-                walk_rows(file, page_size, rel, descs, |v| {
+                walk_rows_named(file, page_size, rel, descs, rn_f, role, |v| {
                     if text_eq(v.get(rn_f), role)
                         && text_eq(v.get(p_f), "M")
                         && int_eq(v.get(ot_f), 13)
@@ -15765,7 +15801,7 @@ pub fn revoke_all_on_all(
         let grantee = &grantee.name;
         // (object, privilege letter, column, object type, schema)
         let mut held: Vec<(String, char, Option<String>, i64, Option<String>)> = Vec::new();
-        walk_rows(file, page_size, upriv, descs, |v| {
+        walk_rows_named(file, page_size, upriv, descs, u_f, grantee, |v| {
             if !text_eq(v.get(u_f), grantee) || grantee_kind(v.get(ut_f)) != user_kind || !may_revoke(v.get(g_f)) {
                 return;
             }
@@ -15927,13 +15963,13 @@ pub fn drop_sequence(file: &mut crate::Image, page_size: usize, name: &str) -> R
     let name_f = sys_fid(file, page_size, "RDB$GENERATORS", "RDB$GENERATOR_NAME")?;
     {
         let want = want.clone();
-        delete_catalog_rows(file, page_size, "RDB$GENERATORS", move |v| {
+        delete_catalog_named(file, page_size, "RDB$GENERATORS", name_f, &want.to_string(), move |v| {
             text_eq(v.get(name_f), &want)
         })?;
     }
     if let Some(class) = class {
         let cls_f = sys_fid(file, page_size, "RDB$SECURITY_CLASSES", "RDB$SECURITY_CLASS")?;
-        delete_catalog_rows(file, page_size, "RDB$SECURITY_CLASSES", move |v| {
+        delete_catalog_named(file, page_size, "RDB$SECURITY_CLASSES", cls_f, &class.to_string(), move |v| {
             text_eq(v.get(cls_f), &class)
         })?;
     }
@@ -15942,7 +15978,7 @@ pub fn drop_sequence(file: &mut crate::Image, page_size: usize, name: &str) -> R
         // generator namespace is its own)
         let rel_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$RELATION_NAME")?;
         let obj_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$OBJECT_TYPE")?;
-        delete_catalog_rows(file, page_size, "RDB$USER_PRIVILEGES", move |v| {
+        delete_catalog_named(file, page_size, "RDB$USER_PRIVILEGES", rel_f, &want.to_string(), move |v| {
             text_eq(v.get(rel_f), &want) && int_eq(v.get(obj_f), 14)
         })?;
     }
@@ -15970,7 +16006,7 @@ fn find_exception(
         fid("RDB$SECURITY_CLASS")?,
     );
     let mut found = None;
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, name_f, name, |v| {
         if found.is_some() || !text_eq(v.get(name_f), name) {
             return;
         }
@@ -16014,7 +16050,7 @@ pub fn procedure_id(file: &crate::Image, page_size: usize, name: &str) -> Option
     // CREATE OR ALTER PROCEDURE must never pick or drop the member's id
     let pk_f = fid("RDB$PACKAGE_NAME");
     let mut out = None;
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, name_f, &want, |v| {
         let plain = !matches!(pk_f.and_then(|f| v.get(f)), Some(Value::Text(_)));
         if out.is_none() && plain && text_eq(v.get(name_f), &want) {
             if let Some(Value::Int(i)) = v.get(id_f) {
@@ -16038,7 +16074,7 @@ fn procedure_id_in_package(file: &crate::Image, page_size: usize, name: &str, pa
     let fid = |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
     let (name_f, id_f, pk_f) = (fid("RDB$PROCEDURE_NAME")?, fid("RDB$PROCEDURE_ID")?, fid("RDB$PACKAGE_NAME")?);
     let mut out = None;
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, name_f, &want, |v| {
         if out.is_none() && text_eq(v.get(name_f), &want) && text_eq(v.get(pk_f), package) {
             if let Some(Value::Int(i)) = v.get(id_f) {
                 out = Some(*i);
@@ -16082,7 +16118,7 @@ pub fn drop_procedure(file: &mut crate::Image, page_size: usize, name: &str) -> 
     let mut class: Option<String> = None;
     {
         let want = want.clone();
-        walk_rows(file, page_size, prel, pdescs, |v| {
+        walk_rows_named(file, page_size, prel, pdescs, pname_f, &want, |v| {
             if is_plain(v) && text_eq(v.get(pname_f), &want) {
                 found = true;
                 if let Some(cf) = pcls_f {
@@ -16124,7 +16160,7 @@ pub fn drop_procedure(file: &mut crate::Image, page_size: usize, name: &str) -> 
             .find(|c| c.name == "RDB$PACKAGE_NAME")
             .map(|c| c.field_id as usize);
         let want = want.clone();
-        walk_rows(file, page_size, pprel, ppdescs, |v| {
+        walk_rows_named(file, page_size, pprel, ppdescs, pp_name_f, &want, |v| {
             let plain = !matches!(pp_pkg_f.and_then(|f| v.get(f)), Some(Value::Text(_)));
             if plain && text_eq(v.get(pp_name_f), &want) {
                 if let Some(sf) = pp_src_f {
@@ -16138,7 +16174,7 @@ pub fn drop_procedure(file: &mut crate::Image, page_size: usize, name: &str) -> 
     // now delete: procedure row, parameter rows, each domain, class, grant
     {
         let want = want.clone();
-        delete_catalog_rows(file, page_size, "RDB$PROCEDURES", move |v| {
+        delete_catalog_named(file, page_size, "RDB$PROCEDURES", pname_f, &want.to_string(), move |v| {
             text_eq(v.get(pname_f), &want)
                 && !matches!(ppkg_f.and_then(|f| v.get(f)), Some(Value::Text(_)))
         })?;
@@ -16147,7 +16183,7 @@ pub fn drop_procedure(file: &mut crate::Image, page_size: usize, name: &str) -> 
         let pp_name_f = sys_fid(file, page_size, "RDB$PROCEDURE_PARAMETERS", "RDB$PROCEDURE_NAME")?;
         let pp_pkg_f = sys_fid(file, page_size, "RDB$PROCEDURE_PARAMETERS", "RDB$PACKAGE_NAME")?;
         let want = want.clone();
-        delete_catalog_rows(file, page_size, "RDB$PROCEDURE_PARAMETERS", move |v| {
+        delete_catalog_named(file, page_size, "RDB$PROCEDURE_PARAMETERS", pp_name_f, &want.to_string(), move |v| {
             text_eq(v.get(pp_name_f), &want)
                 && !matches!(v.get(pp_pkg_f), Some(Value::Text(_)))
         })?;
@@ -16155,7 +16191,7 @@ pub fn drop_procedure(file: &mut crate::Image, page_size: usize, name: &str) -> 
     delete_parameter_domains(file, page_size, &domains)?;
     if let Some(class) = class.filter(|_| !keeping()) {
         let cls_f = sys_fid(file, page_size, "RDB$SECURITY_CLASSES", "RDB$SECURITY_CLASS")?;
-        delete_catalog_rows(file, page_size, "RDB$SECURITY_CLASSES", move |v| {
+        delete_catalog_named(file, page_size, "RDB$SECURITY_CLASSES", cls_f, &class.to_string(), move |v| {
             text_eq(v.get(cls_f), &class)
         })?;
     }
@@ -16163,7 +16199,7 @@ pub fn drop_procedure(file: &mut crate::Image, page_size: usize, name: &str) -> 
         let rel_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$RELATION_NAME")?;
         let obj_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$OBJECT_TYPE")?;
         let want = want.clone();
-        delete_catalog_rows(file, page_size, "RDB$USER_PRIVILEGES", move |v| {
+        delete_catalog_named(file, page_size, "RDB$USER_PRIVILEGES", rel_f, &want.to_string(), move |v| {
             text_eq(v.get(rel_f), &want) && int_eq(v.get(obj_f), 5)
         })?;
     }
@@ -16177,7 +16213,7 @@ pub fn drop_procedure(file: &mut crate::Image, page_size: usize, name: &str) -> 
         // a packaged member shares the bare name and keeps its rows
         let pk_f = sys_fid(file, page_size, "RDB$DEPENDENCIES", "RDB$PACKAGE_NAME").ok();
         let want = want.clone();
-        delete_catalog_rows(file, page_size, "RDB$DEPENDENCIES", move |v| {
+        delete_catalog_named(file, page_size, "RDB$DEPENDENCIES", dn_f, &want.to_string(), move |v| {
             text_eq(v.get(dn_f), &want)
                 && int_eq(v.get(dt_f), 5)
                 && !matches!(pk_f.and_then(|f| v.get(f)), Some(Value::Text(_)))
@@ -16318,7 +16354,7 @@ pub fn create_procedure_with_id(
         let pkg_f = cols.iter().find(|c| c.name == "RDB$PACKAGE_NAME").map(|c| c.field_id as usize);
         let want_pkg = package.map(|(p, _)| catalog_name(p));
         let mut dup = false;
-        walk_rows(file, page_size, prel, descs, |v| {
+        walk_rows_named(file, page_size, prel, descs, name_f, &want, |v| {
             if !text_eq(v.get(name_f), &want) {
                 return;
             }
@@ -16589,7 +16625,7 @@ pub fn domain_validation_present(file: &crate::Image, page_size: usize, name: &s
         return false;
     };
     let mut has = false;
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, name_f, &want, |v| {
         if text_eq(v.get(name_f), &want) && matches!(v.get(vblr_f), Some(Value::Blob(..))) {
             has = true;
         }
@@ -16653,7 +16689,7 @@ pub fn alter_domain_check(
                 let dn_f = sys_fid(file, page_size, "RDB$DEPENDENCIES", "RDB$DEPENDENT_NAME")?;
                 let dt_f = sys_fid(file, page_size, "RDB$DEPENDENCIES", "RDB$DEPENDENT_TYPE")?;
                 let dn = want.clone();
-                delete_catalog_rows(file, page_size, "RDB$DEPENDENCIES", move |v| {
+                delete_catalog_named(file, page_size, "RDB$DEPENDENCIES", dn_f, &dn.to_string(), move |v| {
                     text_eq(v.get(dn_f), &dn) && int_eq(v.get(dt_f), 4)
                 })?;
             }
@@ -16671,7 +16707,7 @@ pub fn alter_domain_check(
     let src_fid = rf_fid("RDB$FIELD_SOURCE").ok_or("no RDB$FIELD_SOURCE")?;
     let rel_fid = rf_fid("RDB$RELATION_NAME").ok_or("no RDB$RELATION_NAME")?;
     let mut tables: Vec<String> = Vec::new();
-    walk_rows(file, page_size, 5, rf_descs, |v| {
+    walk_rows_named(file, page_size, 5, rf_descs, src_fid, &want, |v| {
         if !text_eq(v.get(src_fid), &want) {
             return;
         }
@@ -16941,7 +16977,7 @@ fn collation_exists(file: &crate::Image, page_size: usize, name: &str) -> bool {
     let Some((_, descs)) = fmts.iter().max_by_key(|(n, _)| *n) else { return false };
     let Ok(nf) = sys_fid(file, page_size, "RDB$COLLATIONS", "RDB$COLLATION_NAME") else { return false };
     let mut found = false;
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, nf, name, |v| {
         if text_eq(v.get(nf), name) {
             found = true;
         }
@@ -16977,7 +17013,7 @@ fn collation_base(
     let spf = sys_fid(file, page_size, "RDB$COLLATIONS", "RDB$SPECIFIC_ATTRIBUTES").ok()?;
     let af = sys_fid(file, page_size, "RDB$COLLATIONS", "RDB$COLLATION_ATTRIBUTES").ok()?;
     let mut out: Option<(Option<Vec<u8>>, i64)> = None;
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, nf, base, |v| {
         if text_eq(v.get(nf), base) && int_eq(v.get(csf), charset_id) {
             let spec = match v.get(spf) {
                 Some(Value::Blob(r, n)) => crate::format::read_blob_content(file, page_size, *r, *n),
@@ -17319,7 +17355,7 @@ pub fn drop_collation(file: &mut crate::Image, page_size: usize, name: &str) -> 
     let (_, descs) = fmts.iter().max_by_key(|(n, _)| *n).ok_or("empty format")?;
     let mut found = false;
     let mut system = false;
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, nf, name, |v| {
         if text_eq(v.get(nf), name) {
             found = true;
             if !int_eq(v.get(sysf), 0) {
@@ -17337,7 +17373,7 @@ pub fn drop_collation(file: &mut crate::Image, page_size: usize, name: &str) -> 
         return Err(used);
     }
     let want = name.to_string();
-    delete_catalog_rows(file, page_size, "RDB$COLLATIONS", move |v| text_eq(v.get(nf), &want))?;
+    delete_catalog_named(file, page_size, "RDB$COLLATIONS", nf, &want.to_string(), move |v| text_eq(v.get(nf), &want))?;
     advance_oldest_transactions(file, page_size)
 }
 
@@ -17348,7 +17384,7 @@ fn mapping_exists(file: &crate::Image, page_size: usize, name: &str) -> bool {
     let Some((_, descs)) = fmts.iter().max_by_key(|(n, _)| *n) else { return false };
     let Ok(nf) = sys_fid(file, page_size, "RDB$AUTH_MAPPING", "RDB$MAP_NAME") else { return false };
     let mut found = false;
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, nf, name, |v| {
         if text_eq(v.get(nf), name) {
             found = true;
         }
@@ -17385,7 +17421,7 @@ pub fn drop_mapping(file: &mut crate::Image, page_size: usize, name: &str) -> Re
     }
     let nf = sys_fid(file, page_size, "RDB$AUTH_MAPPING", "RDB$MAP_NAME")?;
     let want = name.to_string();
-    delete_catalog_rows(file, page_size, "RDB$AUTH_MAPPING", move |v| text_eq(v.get(nf), &want))?;
+    delete_catalog_named(file, page_size, "RDB$AUTH_MAPPING", nf, &want.to_string(), move |v| text_eq(v.get(nf), &want))?;
     advance_oldest_transactions(file, page_size)
 }
 
@@ -17409,7 +17445,7 @@ pub fn alter_mapping(
     let nf = sys_fid(file, page_size, "RDB$AUTH_MAPPING", "RDB$MAP_NAME")?;
     {
         let want = name.to_string();
-        delete_catalog_rows(file, page_size, "RDB$AUTH_MAPPING", move |v| text_eq(v.get(nf), &want))?;
+        delete_catalog_named(file, page_size, "RDB$AUTH_MAPPING", nf, &want.to_string(), move |v| text_eq(v.get(nf), &want))?;
     }
     restore_carried_mapping(file, page_size, name, using_, plugin, db, from_type, from, to_type, to)
 }
@@ -17427,7 +17463,7 @@ pub fn relation_external_file(
     let name_f = sys_fid(file, page_size, "RDB$RELATIONS", "RDB$RELATION_NAME").ok()?;
     let ext_f = sys_fid(file, page_size, "RDB$RELATIONS", "RDB$EXTERNAL_FILE").ok()?;
     let mut found: Option<String> = None;
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, name_f, &want, |v| {
         if found.is_none() && text_is(v.get(name_f), &want) {
             if let Some(Value::Text(t)) = v.get(ext_f) {
                 let t = t.trim_end();
@@ -17574,7 +17610,7 @@ pub fn restore_carried_function(
         let pkg_f = cols.iter().find(|c| c.name == "RDB$PACKAGE_NAME").map(|c| c.field_id as usize);
         let want_pkg = package.map(|(p, _)| catalog_name(p));
         let mut dup = false;
-        walk_rows(file, page_size, frel, descs, |v| {
+        walk_rows_named(file, page_size, frel, descs, name_f, &want, |v| {
             if !text_eq(v.get(name_f), &want) {
                 return;
             }
@@ -17848,7 +17884,7 @@ fn create_package_with_ids(
         let (_, descs) = fmts.iter().max_by_key(|(n, _)| *n).ok_or("no RDB$PACKAGES format")?;
         let nf = sys_fid(file, page_size, "RDB$PACKAGES", "RDB$PACKAGE_NAME")?;
         let mut dup = false;
-        walk_rows(file, page_size, prel, descs, |v| { if text_eq(v.get(nf), &want) { dup = true; } });
+        walk_rows_named(file, page_size, prel, descs, nf, &want, |v| { if text_eq(v.get(nf), &want) { dup = true; } });
         if dup {
             return Err(format!("Package {} already exists", want));
         }
@@ -17937,7 +17973,7 @@ pub fn function_id_plain(file: &crate::Image, page_size: usize, name: &str) -> O
     let fid = |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
     let (name_f, id_f, pk_f) = (fid("RDB$FUNCTION_NAME")?, fid("RDB$FUNCTION_ID")?, fid("RDB$PACKAGE_NAME")?);
     let mut out = None;
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, name_f, &want, |v| {
         let plain = !matches!(v.get(pk_f), Some(Value::Text(_)));
         if out.is_none() && plain && text_eq(v.get(name_f), &want) {
             if let Some(Value::Int(i)) = v.get(id_f) {
@@ -17957,7 +17993,7 @@ fn function_id(file: &crate::Image, page_size: usize, name: &str, package: &str)
     let fid = |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
     let (name_f, id_f, pk_f) = (fid("RDB$FUNCTION_NAME")?, fid("RDB$FUNCTION_ID")?, fid("RDB$PACKAGE_NAME")?);
     let mut out = None;
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, name_f, &want, |v| {
         if out.is_none() && text_eq(v.get(name_f), &want) && text_eq(v.get(pk_f), package) {
             if let Some(Value::Int(i)) = v.get(id_f) {
                 out = Some(*i);
@@ -17985,7 +18021,7 @@ fn delete_package_member(file: &mut crate::Image, page_size: usize, is_proc: boo
                 sys_fid(file, page_size, prel_name, "RDB$PACKAGE_NAME"),
                 sys_fid(file, page_size, prel_name, "RDB$FIELD_SOURCE"),
             ) {
-                walk_rows(file, page_size, rel, descs, |v| {
+                walk_rows_named(file, page_size, rel, descs, nf, member, |v| {
                     if text_eq(v.get(nf), member) && text_eq(v.get(pf), package) {
                         if let Some(Value::Text(t)) = v.get(sf) {
                             let d = t.trim_end().to_string();
@@ -18002,13 +18038,13 @@ fn delete_package_member(file: &mut crate::Image, page_size: usize, is_proc: boo
         let nf = sys_fid(file, page_size, prel_name, pname_c)?;
         let pf = sys_fid(file, page_size, prel_name, "RDB$PACKAGE_NAME")?;
         let (m, pk) = (member.to_string(), package.to_string());
-        delete_catalog_rows(file, page_size, prel_name, move |v| text_eq(v.get(nf), &m) && text_eq(v.get(pf), &pk))?;
+        delete_catalog_named(file, page_size, prel_name, nf, &m.to_string(), move |v| text_eq(v.get(nf), &m) && text_eq(v.get(pf), &pk))?;
     }
     {
         let nf = sys_fid(file, page_size, mrel, mname_c)?;
         let pf = sys_fid(file, page_size, mrel, "RDB$PACKAGE_NAME")?;
         let (m, pk) = (member.to_string(), package.to_string());
-        delete_catalog_rows(file, page_size, mrel, move |v| text_eq(v.get(nf), &m) && text_eq(v.get(pf), &pk))?;
+        delete_catalog_named(file, page_size, mrel, nf, &m.to_string(), move |v| text_eq(v.get(nf), &m) && text_eq(v.get(pf), &pk))?;
     }
     delete_parameter_domains(file, page_size, &domains)?;
     Ok(())
@@ -18056,7 +18092,7 @@ fn carried_member_defaults(
     // collect (name, def-blob, src-blob) in the walk; read the blobs after,
     // the way domain_type does (no blob read inside the row closure)
     let mut hits: Vec<(String, (u16, u64), Option<(u16, u64)>)> = Vec::new();
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, name_f, &want_m, |v| {
         if !text_eq(v.get(name_f), &want_m) {
             return;
         }
@@ -18109,7 +18145,7 @@ pub fn create_package_body(
         let nf = sys_fid(file, page_size, "RDB$PACKAGES", "RDB$PACKAGE_NAME")?;
         let vf = sys_fid(file, page_size, "RDB$PACKAGES", "RDB$VALID_BODY_FLAG")?;
         let (mut found, mut has_body) = (false, false);
-        walk_rows(file, page_size, prel, descs, |v| {
+        walk_rows_named(file, page_size, prel, descs, nf, &want, |v| {
             if text_eq(v.get(nf), &want) {
                 found = true;
                 // 0: the body of a header that has changed since
@@ -18359,7 +18395,7 @@ fn package_members(file: &crate::Image, page_size: usize, package: &str) -> Vec<
         let (Some(rel), Some(formats)) = (crate::resolve_relation(file, page_size, relation), system_relation_formats(file, page_size, relation)) else { continue };
         let Some((_, descs)) = formats.iter().max_by_key(|(n, _)| *n) else { continue };
         let mut rows = Vec::new();
-        walk_rows(file, page_size, rel, descs, |v| {
+        walk_rows_named(file, page_size, rel, descs, pkg_f, package, |v| {
             if let (true, Some(Value::Text(n)), Some(Value::Int(i))) = (text_eq(v.get(pkg_f), package), v.get(name_f), v.get(id_f)) {
                 rows.push((n.trim_end().to_string(), *i, v.to_vec()));
             }
@@ -18465,7 +18501,7 @@ pub fn drop_package_body(file: &mut crate::Image, page_size: usize, name: &str) 
         sys_fid(file, page_size, "RDB$DEPENDENCIES", "RDB$DEPENDENT_NAME")?,
         sys_fid(file, page_size, "RDB$DEPENDENCIES", "RDB$DEPENDENT_TYPE")?,
     );
-    delete_catalog_rows(file, page_size, "RDB$DEPENDENCIES", |v| text_eq(v.get(dn_f), &want) && int_eq(v.get(dt_f), 19))?;
+    delete_catalog_named(file, page_size, "RDB$DEPENDENCIES", dn_f, &want.to_string(), |v| text_eq(v.get(dn_f), &want) && int_eq(v.get(dt_f), 19))?;
     advance_oldest_transactions(file, page_size)
 }
 
@@ -18480,7 +18516,7 @@ pub fn drop_package(file: &mut crate::Image, page_size: usize, name: &str) -> Re
         let (_, descs) = fmts.iter().max_by_key(|(n, _)| *n).ok_or("empty")?;
         let nf = sys_fid(file, page_size, "RDB$PACKAGES", "RDB$PACKAGE_NAME")?;
         let mut found = false;
-        walk_rows(file, page_size, prel, descs, |v| { if text_eq(v.get(nf), &want) { found = true; } });
+        walk_rows_named(file, page_size, prel, descs, nf, &want, |v| { if text_eq(v.get(nf), &want) { found = true; } });
         if !found {
             return Err(format!("Package {} not found", want));
         }
@@ -18495,7 +18531,7 @@ pub fn drop_package(file: &mut crate::Image, page_size: usize, name: &str) -> Re
         if let (Some(rel), Some(fmts)) = (crate::resolve_relation(file, page_size, tbl), system_relation_formats(file, page_size, tbl)) {
             if let Some((_, descs)) = fmts.iter().max_by_key(|(n, _)| *n) {
                 if let (Ok(pf), Ok(sf)) = (sys_fid(file, page_size, tbl, pkgcol), sys_fid(file, page_size, tbl, srccol)) {
-                    walk_rows(file, page_size, rel, descs, |v| {
+                    walk_rows_named(file, page_size, rel, descs, pf, &want, |v| {
                         if text_eq(v.get(pf), &want) {
                             if let Some(Value::Text(t)) = v.get(sf) {
                                 let d = t.trim_end().to_string();
@@ -18512,7 +18548,7 @@ pub fn drop_package(file: &mut crate::Image, page_size: usize, name: &str) -> Re
     let del_by_pkg = |file: &mut crate::Image, tbl: &str| -> Result<(), String> {
         let pf = sys_fid(file, page_size, tbl, "RDB$PACKAGE_NAME")?;
         let w = want.clone();
-        delete_catalog_rows(file, page_size, tbl, move |v| text_eq(v.get(pf), &w)).map(|_| ())
+        delete_catalog_named(file, page_size, tbl, pf, &w.to_string(), move |v| text_eq(v.get(pf), &w)).map(|_| ())
     };
     del_by_pkg(file, "RDB$PROCEDURE_PARAMETERS")?;
     del_by_pkg(file, "RDB$FUNCTION_ARGUMENTS")?;
@@ -18522,7 +18558,7 @@ pub fn drop_package(file: &mut crate::Image, page_size: usize, name: &str) -> Re
     {
         let nf = sys_fid(file, page_size, "RDB$PACKAGES", "RDB$PACKAGE_NAME")?;
         let w = want.clone();
-        delete_catalog_rows(file, page_size, "RDB$PACKAGES", move |v| text_eq(v.get(nf), &w))?;
+        delete_catalog_named(file, page_size, "RDB$PACKAGES", nf, &w.to_string(), move |v| text_eq(v.get(nf), &w))?;
     }
     // the package's OWN dependency rows go with it - the engine records
     // a body's reads under the PACKAGE's name (RDB$DEPENDENT_NAME = the
@@ -18534,7 +18570,7 @@ pub fn drop_package(file: &mut crate::Image, page_size: usize, name: &str) -> Re
         let dn_f = sys_fid(file, page_size, "RDB$DEPENDENCIES", "RDB$DEPENDENT_NAME")?;
         let dt_f = sys_fid(file, page_size, "RDB$DEPENDENCIES", "RDB$DEPENDENT_TYPE")?;
         let w = want.clone();
-        delete_catalog_rows(file, page_size, "RDB$DEPENDENCIES", move |v| {
+        delete_catalog_named(file, page_size, "RDB$DEPENDENCIES", dn_f, &w.to_string(), move |v| {
             text_eq(v.get(dn_f), &w) && (int_eq(v.get(dt_f), 18) || int_eq(v.get(dt_f), 19))
         })?;
     }
@@ -18569,7 +18605,7 @@ pub fn restore_carried_package(
             .map(|c| c.field_id as usize)
             .ok_or("no RDB$PACKAGE_NAME column")?;
         let mut dup = false;
-        walk_rows(file, page_size, prel, descs, |v| {
+        walk_rows_named(file, page_size, prel, descs, name_f, &want, |v| {
             if text_eq(v.get(name_f), &want) {
                 dup = true;
             }
@@ -18716,20 +18752,20 @@ pub fn drop_exception(file: &mut crate::Image, page_size: usize, name: &str) -> 
     let name_f = sys_fid(file, page_size, "RDB$EXCEPTIONS", "RDB$EXCEPTION_NAME")?;
     {
         let want = want.clone();
-        delete_catalog_rows(file, page_size, "RDB$EXCEPTIONS", move |v| {
+        delete_catalog_named(file, page_size, "RDB$EXCEPTIONS", name_f, &want.to_string(), move |v| {
             text_eq(v.get(name_f), &want)
         })?;
     }
     if let Some(class) = class {
         let cls_f = sys_fid(file, page_size, "RDB$SECURITY_CLASSES", "RDB$SECURITY_CLASS")?;
-        delete_catalog_rows(file, page_size, "RDB$SECURITY_CLASSES", move |v| {
+        delete_catalog_named(file, page_size, "RDB$SECURITY_CLASSES", cls_f, &class.to_string(), move |v| {
             text_eq(v.get(cls_f), &class)
         })?;
     }
     {
         let rel_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$RELATION_NAME")?;
         let obj_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$OBJECT_TYPE")?;
-        delete_catalog_rows(file, page_size, "RDB$USER_PRIVILEGES", move |v| {
+        delete_catalog_named(file, page_size, "RDB$USER_PRIVILEGES", rel_f, &want.to_string(), move |v| {
             text_eq(v.get(rel_f), &want) && int_eq(v.get(obj_f), 7)
         })?;
     }
@@ -18750,7 +18786,7 @@ fn find_role(file: &crate::Image, page_size: usize, name: &str) -> Option<(i64, 
         fid("RDB$SECURITY_CLASS")?,
     );
     let mut found = None;
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, name_f, name, |v| {
         if found.is_some() || !text_eq(v.get(name_f), name) {
             return;
         }
@@ -18823,13 +18859,13 @@ pub fn drop_role(file: &mut crate::Image, page_size: usize, name: &str) -> Resul
     let name_f = sys_fid(file, page_size, "RDB$ROLES", "RDB$ROLE_NAME")?;
     {
         let want = want.clone();
-        delete_catalog_rows(file, page_size, "RDB$ROLES", move |v| {
+        delete_catalog_named(file, page_size, "RDB$ROLES", name_f, &want.to_string(), move |v| {
             text_eq(v.get(name_f), &want)
         })?;
     }
     if let Some(class) = class {
         let cls_f = sys_fid(file, page_size, "RDB$SECURITY_CLASSES", "RDB$SECURITY_CLASS")?;
-        delete_catalog_rows(file, page_size, "RDB$SECURITY_CLASSES", move |v| {
+        delete_catalog_named(file, page_size, "RDB$SECURITY_CLASSES", cls_f, &class.to_string(), move |v| {
             text_eq(v.get(cls_f), &class)
         })?;
     }
@@ -19581,7 +19617,7 @@ pub fn collation_lookup(
     let idf = sys_fid(file, page_size, "RDB$COLLATIONS", "RDB$COLLATION_ID").ok()?;
     let sysf = sys_fid(file, page_size, "RDB$COLLATIONS", "RDB$SYSTEM_FLAG").ok()?;
     let mut out = None;
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, nf, name, |v| {
         if !text_eq(v.get(nf), name) {
             return;
         }

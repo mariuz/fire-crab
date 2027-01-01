@@ -134,6 +134,38 @@ pub fn guard_row(mut row: Vec<Value>, descs: &[Descriptor]) -> Vec<Value> {
     row
 }
 
+/// A catalog column and the names looked for in it, asked of a row's stored
+/// bytes: most rows of a catalog are another object's, and decoding them is
+/// what a walk of it costs.
+pub struct NameKey<'a> {
+    at: usize,
+    /// where the name stands in the row; `None` where only the decoded row
+    /// can tell (a name of other characters, a column that is no CHAR)
+    bytes: Option<std::ops::Range<usize>>,
+    names: &'a [&'a str],
+}
+
+impl<'a> NameKey<'a> {
+    pub fn of(descs: &[Descriptor], at: usize, names: &'a [&'a str]) -> NameKey<'a> {
+        let plain = |n: &&str| n.is_ascii() && !n.ends_with(|c: char| c.is_ascii_whitespace());
+        let bytes = descs
+            .get(at)
+            .filter(|d| names.iter().all(plain) && d.dtype == dtype::TEXT && names.iter().all(|n| n.len() < d.length as usize))
+            .map(|d| d.offset as usize..d.offset as usize + d.length as usize);
+        NameKey { at, bytes, names }
+    }
+
+    /// False: the row's column holds none of the names.
+    pub fn may_be(&self, image: &[u8]) -> bool {
+        let Some(range) = &self.bytes else { return true };
+        if image.get(self.at / 8).is_none_or(|b| b & (1 << (self.at % 8)) != 0) {
+            return false; // NULL
+        }
+        let Some(field) = image.get(range.clone()) else { return true };
+        self.names.iter().any(|n| field.starts_with(n.as_bytes()) && field[n.len()].is_ascii_whitespace())
+    }
+}
+
 /// Is there anything for [guard_row] to do?
 pub fn row_reads_like_sql(row: &[Value], descs: &[Descriptor]) -> bool {
     row.iter().zip(descs).any(|(v, d)| {
@@ -229,5 +261,36 @@ mod tests {
         assert_eq!(g.matches('.').count(), 3);
         assert_eq!(bare(&g), sql);
         assert_eq!(guard_sql(&g), None);
+    }
+}
+
+#[cfg(test)]
+mod name_key_tests {
+    use super::*;
+
+    fn row(name: Option<&str>) -> Vec<u8> {
+        let mut image = vec![if name.is_none() { 2u8 } else { 0 }, 0, 0, 0];
+        image.extend_from_slice(b"12345678");
+        let mut field = name.unwrap_or("").as_bytes().to_vec();
+        field.resize(NAME_WIDTH as usize, b' ');
+        image.extend(field);
+        image
+    }
+
+    #[test]
+    fn a_row_is_passed_over_only_when_it_holds_none_of_the_names() {
+        let d = |dtype, offset, length| Descriptor { dtype, offset, length, scale: 0, sub_type: 4, flags: 0 };
+        let descs = [d(dtype::INT64, 4, 8), d(dtype::TEXT, 12, NAME_WIDTH)];
+        let may = |names: &[&str], name| NameKey::of(&descs, 1, names).may_be(&row(name));
+        assert!(may(&["T1"], Some("T1")));
+        assert!(may(&["X", "T1"], Some("T1")));
+        assert!(may(&["a b"], Some("a b")));
+        assert!(!may(&["T1"], Some("T10")));
+        assert!(!may(&["T10"], Some("T1")));
+        assert!(!may(&["T1"], Some("t1")));
+        assert!(!may(&["T1"], None));
+        assert!(!may(&[], Some("T1")));
+        // (the decoded row tells)
+        assert!(may(&["É"], Some("T1")));
     }
 }
