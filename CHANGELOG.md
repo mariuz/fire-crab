@@ -219,6 +219,13 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
+## v0.5.100 — 2027-01-01
+
+Arguments by name; selects, views and writes the compiler describes and runs; computed
+columns of any expression; DDL in a large catalog 3 to 6 times faster.
+The full sweep: 719 gates, 32,004 checks the same as the engine.
+The upstream suite: 1520 of 2892.
+
 ## 2027-01-01 — arguments by name, selects of any shape, computed columns (`ods`, `dsql`, `exe`, `wire`)
 
 **Converted**
