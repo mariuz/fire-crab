@@ -2222,6 +2222,8 @@ struct P<'a> {
     hidden: Vec<Dsc>,
     /// the select to come is an INSERT's source: no INTO
     insert_src: bool,
+    /// ...or a branch of a UNION: what follows it is the union's
+    union_branch: bool,
     /// ...or a declared cursor's, of this name: it ends at the parenthesis
     cursor_src: Option<String>,
     /// ...its columns' names, once it is read
@@ -2383,6 +2385,7 @@ impl<'a> P<'a> {
             local_vars: Vec::new(),
             hidden: Vec::new(),
             insert_src: false,
+            union_branch: false,
             cursor_src: None,
             cursor_columns: Vec::new(),
             var_dscs: Default::default(),
@@ -9228,6 +9231,7 @@ fn view_statement(sql: &str, ncols: usize) -> Option<ForSel> {
         local_vars: Vec::new(),
         hidden: Vec::new(),
         insert_src: false,
+        union_branch: false,
         cursor_src: None,
         cursor_columns: Vec::new(),
         var_dscs: Default::default(),
@@ -9298,6 +9302,7 @@ pub fn compile_view_columns(sql: &str) -> Option<Vec<Option<Vec<u8>>>> {
         local_vars: Vec::new(),
         hidden: Vec::new(),
         insert_src: false,
+        union_branch: false,
         cursor_src: None,
         cursor_columns: Vec::new(),
         var_dscs: Default::default(),
@@ -9533,6 +9538,7 @@ pub fn compile_view_check(sql: &str, columns: &[(String, String)], star: bool) -
         local_vars: Vec::new(),
         hidden: Vec::new(),
         insert_src: false,
+        union_branch: false,
         cursor_src: None,
         cursor_columns: Vec::new(),
         var_dscs: Default::default(),
@@ -9649,6 +9655,7 @@ fn compile_view_select_inner(sql: &str) -> Option<Vec<u8>> {
         local_vars: Vec::new(),
         hidden: Vec::new(),
         insert_src: false,
+        union_branch: false,
         cursor_src: None,
         cursor_columns: Vec::new(),
         var_dscs: Default::default(),
@@ -11390,7 +11397,7 @@ fn of_trigger_row(v: &Val) -> bool {
 /// `SUM(N) + G` SUM then G, `MAX(N), MAX(N) + 1` one MAX): a group field
 /// takes (or reuses) its key slot, an aggregate parsed in aggregate mode -
 /// a fid into `parse_map` - takes (or reuses) its verb's slot.
-fn rebuild_agg_item(map: &mut Vec<MapEntry>, v: &Val, gfields: &[Val], fid_ctx: u8, parse_map: &[MapEntry]) -> Option<Val> {
+fn rebuild_agg_item(map: &mut Vec<MapEntry>, v: &Val, gfields: &[Val], (from, fid_ctx): (u8, u8), parse_map: &[MapEntry]) -> Option<Val> {
     let mut slot_of = |map: &mut Vec<MapEntry>, e: MapEntry| -> u16 {
         match map.iter().position(|x| *x == e) {
             Some(i) => i as u16,
@@ -11401,7 +11408,8 @@ fn rebuild_agg_item(map: &mut Vec<MapEntry>, v: &Val, gfields: &[Val], fid_ctx: 
         }
     };
     match v {
-        Val::Fid(c, s) if *c == fid_ctx => {
+        // (`from`: the place the aggregate had while the list was read)
+        Val::Fid(c, s) if *c == from => {
             let e = parse_map.get(*s as usize)?.clone();
             Some(Val::Fid(fid_ctx, slot_of(map, e)))
         }
@@ -11433,7 +11441,7 @@ fn rebuild_agg_item(map: &mut Vec<MapEntry>, v: &Val, gfields: &[Val], fid_ctx: 
             })
         }
         v if is_leaf_val(v) => Some(v.clone()),
-        _ => map_children(v, &mut |c| rebuild_agg_item(map, c, gfields, fid_ctx, parse_map)),
+        _ => map_children(v, &mut |c| rebuild_agg_item(map, c, gfields, (from, fid_ctx), parse_map)),
     }
 }
 
@@ -14567,6 +14575,15 @@ struct BodyUnion {
         Option<Val>,
         Option<Vec<Val>>,
     )>,
+    /// ...or, where one of them is more than that, each as a select of its
+    /// own with its values in the union's types
+    selects: Vec<(ForSel, Vec<Val>)>,
+}
+
+impl BodyUnion {
+    fn width(&self) -> usize {
+        self.branches.first().map(|b| b.3.len()).or(self.selects.first().map(|s| s.1.len())).unwrap_or(0)
+    }
 }
 
 /// One window of a windowed select: blr_partition_by's operands -
@@ -14818,7 +14835,16 @@ fn emit_for_rse(out: &mut Vec<u8>, f: &ForSel) {
         // closes it (probed)
         out.push(blr::UNION);
         out.push(u.ctx);
-        out.push(u.branches.len() as u8);
+        out.push((u.branches.len() + u.selects.len()) as u8);
+        for (one, cols) in &u.selects {
+            emit_for_rse(out, one);
+            out.push(blr::MAP);
+            out.extend_from_slice(&(cols.len() as u16).to_le_bytes());
+            for (fi, c) in cols.iter().enumerate() {
+                out.extend_from_slice(&(fi as u16).to_le_bytes());
+                emit_val(out, c);
+            }
+        }
         for (st, bctx, bwher, cols, bfirst, bskip, bproj) in &u.branches {
             out.push(blr::RSE);
             out.push(1);
@@ -14990,8 +15016,8 @@ fn emit_for_rse(out: &mut Vec<u8>, f: &ForSel) {
         // a DISTINCT union: blr_project over its fids, after the
         // statement's sort (measured)
         out.push(blr::PROJECT);
-        out.push(u.branches[0].3.len() as u8);
-        for i in 0..u.branches[0].3.len() {
+        out.push(u.width() as u8);
+        for i in 0..u.width() {
             emit_val(out, &Val::Fid(u.ctx, i as u16));
         }
     }
@@ -16004,13 +16030,336 @@ impl<'a> P<'a> {
         Some(joins)
     }
 
+    /// The row limits behind a select: OFFSET / FETCH and ROWS.
+    fn row_limits(&mut self, first: &mut Option<Val>, skip: &mut Option<Val>) -> Option<()> {
+        // OFFSET n ROW[S] / FETCH FIRST|NEXT n ROW[S] ONLY - the
+        // standard spelling of SKIP and FIRST, same rse clauses in
+        // the same probed order (probed)
+        if matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "OFFSET")
+        {
+            if skip.is_some() {
+                return None;
+            }
+            self.i += 1;
+            let Some(Tok::Int(n)) = self.t.get(self.i) else {
+                return None;
+            };
+            *skip = Some(Val::Int(i32::try_from(*n).ok()?));
+            self.i += 1;
+            if !(matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "ROW" || w == "ROWS"))
+            {
+                return None;
+            }
+            self.i += 1;
+        }
+        if self.kw("FETCH") {
+            if first.is_some() {
+                return None;
+            }
+            if !(matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "FIRST" || w == "NEXT"))
+            {
+                return None;
+            }
+            self.i += 1;
+            let Some(Tok::Int(n)) = self.t.get(self.i) else {
+                return None;
+            };
+            *first = Some(Val::Int(i32::try_from(*n).ok()?));
+            self.i += 1;
+            if !(matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "ROW" || w == "ROWS"))
+            {
+                return None;
+            }
+            self.i += 1;
+            if !matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "ONLY")
+            {
+                return None;
+            }
+            self.i += 1;
+        }
+        // ROWS m TO n - the legacy row limits: first = (n - m) + 1
+        // and skip = m - 1, both UNFOLDED arithmetic (probed)
+        if self.kw("ROWS") {
+            if first.is_some() || skip.is_some() {
+                return None;
+            }
+            let Some(Tok::Int(m)) = self.t.get(self.i) else {
+                return None;
+            };
+            let m = i32::try_from(*m).ok()?;
+            self.i += 1;
+            if matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "TO") {
+                self.i += 1;
+                let Some(Tok::Int(n)) = self.t.get(self.i) else {
+                    return None;
+                };
+                let n = i32::try_from(*n).ok()?;
+                self.i += 1;
+                *first = Some(Val::Add(
+                    Box::new(Val::Sub(
+                        Box::new(Val::Int(n)),
+                        Box::new(Val::Int(m)),
+                    )),
+                    Box::new(Val::Int(1)),
+                ));
+                *skip = Some(Val::Sub(
+                    Box::new(Val::Int(m)),
+                    Box::new(Val::Int(1)),
+                ));
+            } else {
+                // ROWS n alone is blr_first n (measured)
+                *first = Some(Val::Int(m));
+            }
+        }
+        Some(())
+    }
+
+    /// A UNION ahead with a branch that is more than one table's columns:
+    /// a join, a group, an aggregate, a window, a derived table, a
+    /// procedure.
+    fn structured_union_ahead(&self) -> bool {
+        let (mut union, mut rich, mut from) = (false, false, false);
+        let aggregate = |w: &str| stat_agg_arity(w).is_some() || matches!(w, "LIST" | "COUNT" | "SUM" | "MIN" | "MAX" | "AVG");
+        let mut nested: Vec<bool> = Vec::new();
+        for j in self.i..self.t.len() {
+            let called = matches!(self.t.get(j + 1), Some(Tok::LParen));
+            match &self.t[j] {
+                Tok::LParen => nested.push(matches!(self.t.get(j + 1), Some(Tok::Ident(w)) if w == "SELECT")),
+                Tok::RParen if nested.is_empty() => break,
+                Tok::RParen => {
+                    nested.pop();
+                }
+                Tok::Semi => break,
+                Tok::Comma if nested.is_empty() && from => rich = true,
+                Tok::Ident(w) if nested.is_empty() => match w.as_str() {
+                    "INTO" | "DO" | "AS" if from => break,
+                    "ORDER" if union => break,
+                    "SELECT" => from = false,
+                    "UNION" => union = true,
+                    "FROM" if !self.from_is_distinct(j) => {
+                        from = true;
+                        rich |= called || matches!(self.t.get(j + 2), Some(Tok::LParen));
+                    }
+                    "JOIN" | "GROUP" | "HAVING" => rich = true,
+                    "OVER" => rich = true,
+                    _ => rich |= called && !from && aggregate(w),
+                },
+                // (a subquery in the list)
+                Tok::Ident(w) if !from && w == "SELECT" => rich = true,
+                Tok::Ident(w) if !from && called && !nested.contains(&true) => rich |= aggregate(w),
+                _ => {}
+            }
+        }
+        union && rich
+    }
+
+    /// A value of a select with what it reads from a map - an aggregate's,
+    /// a window's - put in place of the slot, and a subquery by its type:
+    /// what the types of a UNION are found from.
+    fn typed_value(&self, v: &Val, one: &ForSel, depth: u8) -> Option<Val> {
+        let of = |d: Dsc| Val::Cast(d, Box::new(Val::Null));
+        let entry = |e: &MapEntry| match e {
+            MapEntry::Key(k) | MapEntry::Agg(blr::AGG_MAX | blr::AGG_MIN, Some(k)) if depth < 4 => {
+                self.typed_value(k, one, depth + 1)
+            }
+            MapEntry::Agg(verb, arg) => Some(of(self.agg_dsc(*verb, arg)?)),
+            MapEntry::Fn(name, _) if matches!(name.as_str(), "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE") => {
+                Some(of(Dsc::Num(blr::INT64, 0)))
+            }
+            _ => None,
+        };
+        match v {
+            Val::Fid(c, slot) => {
+                let map = match one.windows.iter().find(|w| w.ctx == *c) {
+                    Some(w) => &w.map,
+                    None if one.aggregate && one.agg_ctx == *c => &one.map,
+                    None => return Some(of(branch_dsc_to_dsc(self.derived_dsc(v)?)?)),
+                };
+                entry(map.get(*slot as usize)?)
+            }
+            Val::DerivedWrap(_, e) | Val::DerivedWrapN(_, e) => self.typed_value(e, one, depth),
+            Val::ScalarSub(s) => Some(of(self.item_dsc(s)?)),
+            v if is_leaf_val(v) => Some(v.clone()),
+            v => map_children(v, &mut |c| self.typed_value(c, one, depth)).or_else(|| Some(v.clone())),
+        }
+    }
+
+    /// ...that statement: each branch is a select of its own, its streams
+    /// numbered after the union's and after the branches before it, and its
+    /// values are a map over it (measured).
+    fn union_of_selects(&mut self, is_for: bool) -> Option<TrigStmt> {
+        let insert_src = std::mem::take(&mut self.insert_src);
+        let around = std::mem::take(&mut self.streams);
+        let base = self.base;
+        let ctx = u8::try_from(around.len()).ok()?.checked_add(base)?;
+        let anonymous = Stream {
+            name: String::new(),
+            alias: None,
+            derived: None,
+            sub: self.in_sub,
+            cur: None,
+            proc_args: None,
+            series: None,
+            using: Vec::new(),
+            inner: false,
+        };
+        let mut streams = around;
+        streams.push(anonymous.clone());
+        let mut selects: Vec<ForSel> = Vec::new();
+        let mut all: Option<bool> = None;
+        loop {
+            self.base = base.checked_add(u8::try_from(streams.len()).ok()?)?;
+            self.union_branch = true;
+            let TrigStmt::ForSel(one) = self.select_stmt(false)? else { return None };
+            streams.append(&mut self.streams);
+            selects.push(*one);
+            if !self.kw("UNION") {
+                break;
+            }
+            let more = self.kw("ALL");
+            if *all.get_or_insert(more) != more || !self.kw("SELECT") {
+                return None; // mixed ALL / distinct: unprobed
+            }
+        }
+        self.base = base;
+        self.streams = streams;
+        let mut cols: Vec<Vec<Val>> = selects.iter().map(|s| s.col_vals.clone()).collect();
+        let n = cols[0].len();
+        if cols.iter().any(|c| c.len() != n) {
+            return None;
+        }
+        let typed: Vec<Vec<Val>> = selects
+            .iter()
+            .map(|s| s.col_vals.iter().map(|v| self.typed_value(v, s, 0)).collect())
+            .collect::<Option<_>>()?;
+        let mut common = typed.clone();
+        self.unify_union(&mut common)?;
+        for (b, own) in cols.iter_mut().enumerate() {
+            for (k, v) in own.iter_mut().enumerate() {
+                if common[b][k] != typed[b][k] {
+                    let Val::Cast(d, _) = &common[b][k] else { return None };
+                    let cast = Val::Cast(*d, Box::new(v.clone()));
+                    // (a derived table's column is cast as an expression of
+                    // that table - measured)
+                    *v = match v {
+                        Val::Field(c, _)
+                            if c.checked_sub(base)
+                                .and_then(|i| self.streams.get(i as usize))
+                                .is_some_and(|s| s.derived.is_some()) =>
+                        {
+                            Val::DerivedWrap(*c, Box::new(cast))
+                        }
+                        _ => cast,
+                    };
+                }
+            }
+        }
+        let mut sort: Vec<(bool, Val)> = Vec::new();
+        if self.kw("ORDER") {
+            if !self.kw("BY") {
+                return None;
+            }
+            loop {
+                let Some(Tok::Int(k)) = self.t.get(self.i) else { return None };
+                let k = usize::try_from(*k).ok()?.checked_sub(1).filter(|k| *k < n)?;
+                self.i += 1;
+                let descending = self.kw("DESC");
+                if !descending {
+                    let _ = self.kw("ASC");
+                }
+                let key = self.nulls_placement(Val::Fid(ctx, k as u16))?;
+                sort.push((descending, key));
+                if !matches!(self.t.get(self.i), Some(Tok::Comma)) {
+                    break;
+                }
+                self.i += 1;
+            }
+        }
+        let (mut first, mut skip) = (None, None);
+        self.row_limits(&mut first, &mut skip)?;
+        let mut into: Vec<u16> = Vec::new();
+        if !insert_src {
+            if !self.kw("INTO") {
+                return None;
+            }
+            loop {
+                if matches!(self.t.get(self.i), Some(Tok::Colon)) {
+                    self.i += 1;
+                }
+                let Some(Tok::Ident(name)) = self.t.get(self.i) else { return None };
+                into.push(self.target(name)?);
+                self.i += 1;
+                if !matches!(self.t.get(self.i), Some(Tok::Comma)) {
+                    break;
+                }
+                self.i += 1;
+            }
+            if into.len() != n {
+                return None;
+            }
+        }
+        let (mut label, mut do_stmt) = (None, None);
+        if is_for {
+            let at = self.next_label;
+            self.next_label += 1;
+            if !self.kw("DO") {
+                return None;
+            }
+            self.loop_labels.push((self.pending_loop_label.take(), at));
+            let body = self.trig_stmt();
+            self.loop_labels.pop();
+            self.next_label = at;
+            label = Some(at);
+            do_stmt = Some(Box::new(body?));
+        } else if !matches!(self.t.get(self.i), Some(Tok::Ident(w)) if insert_src && w == "RETURNING") {
+            if !matches!(self.t.get(self.i), Some(Tok::Semi)) {
+                return None;
+            }
+            self.i += 1;
+        }
+        Some(TrigStmt::ForSel(Box::new(ForSel {
+            label,
+            stream: anonymous,
+            ctx,
+            cursor: None,
+            lock: false,
+            joins: Vec::new(),
+            windows: Vec::new(),
+            distinct: false,
+            plan: None,
+            union_: Some(BodyUnion {
+                ctx,
+                all: all?,
+                branches: Vec::new(),
+                selects: selects.into_iter().zip(cols).collect(),
+            }),
+            aggregate: false,
+            agg_ctx: 0,
+            map: Vec::new(),
+            group_keys: Vec::new(),
+            boolean: None,
+            having: None,
+            sort,
+            first,
+            skip,
+            col_vals: (0..n).map(|i| Val::Fid(ctx, i as u16)).collect(),
+            into,
+            do_stmt,
+            recurse: None,
+        })))
+    }
+
     /// (FOR) SELECT as a body statement, self.i past SELECT. The
     /// whole probed select machinery: FIRST/SKIP, aggregates,
     /// GROUP BY/HAVING, ORDER BY, INTO variables, and for the FOR
     /// form a DO statement (its label numbers with the WHILEs).
     fn select_stmt(&mut self, is_for: bool) -> Option<TrigStmt> {
+        let branch = std::mem::take(&mut self.union_branch);
+        if !branch && self.cursor_src.is_none() && self.structured_union_ahead() {
+            return self.union_of_selects(is_for);
+        }
         let cursor_src = self.cursor_src.take();
-        let insert_src = std::mem::take(&mut self.insert_src) || cursor_src.is_some();
+        let insert_src = branch || std::mem::take(&mut self.insert_src) || cursor_src.is_some();
         let mut first: Option<Val> = None;
         let mut skip: Option<Val> = None;
         // (also set by the OFFSET/FETCH spelling after the sort)
@@ -16058,7 +16407,7 @@ impl<'a> P<'a> {
         // statement's FIRST slot - look ahead and reserve it so the
         // branch streams number after it (probed)
         let mut has_union = false;
-        {
+        if !branch {
             let mut j = self.i;
             let mut depth = 0i32;
             while let Some(t) = self.t.get(j) {
@@ -16642,7 +16991,7 @@ impl<'a> P<'a> {
                     Tok::LParen => depth += 1,
                     Tok::RParen => depth -= 1,
                     Tok::Semi => break,
-                    Tok::Ident(w) if depth == 0 && (w == "INTO" || w == "DO") => break,
+                    Tok::Ident(w) if depth == 0 && (w == "INTO" || w == "DO" || branch && w == "UNION") => break,
                     Tok::Ident(w) if depth == 0 && w == "ORDER" => clause = 1,
                     Tok::Ident(w) if depth == 0 && w == "GROUP" => clause = 2,
                     Tok::Ident(w) if depth == 0 && w == "HAVING" => clause = 3,
@@ -16670,7 +17019,6 @@ impl<'a> P<'a> {
         // window: the statement IS an aggregate whatever node holds the
         // call - a CASE's condition included, which then refuses in the
         // rebuild rather than compile a map slot with no aggregate node)
-        let _ = agg_ctx_ahead;
         if subs_in_list && union_ctx.is_some() {
             return None;
         }
@@ -16814,6 +17162,7 @@ impl<'a> P<'a> {
                 ctx: uctx,
                 all,
                 branches,
+                selects: Vec::new(),
             });
         }
         let mut group_keys: Vec<Val> = Vec::new();
@@ -16860,7 +17209,7 @@ impl<'a> P<'a> {
                 };
                 let key = match key {
                     Val::Int(n) => match items.get(usize::try_from(n).ok()?.checked_sub(1)?)? {
-                        Item::Col(v) | Item::Expr(v) if !contains_fid_ctx(v, self.agg_fid_ctx) || !agg_expr_ahead => v.clone(),
+                        Item::Col(v) | Item::Expr(v) if !contains_fid_ctx(v, agg_ctx_ahead) || !agg_expr_ahead => v.clone(),
                         _ => return None,
                     },
                     other => other,
@@ -17045,7 +17394,7 @@ impl<'a> P<'a> {
             for it in &items {
                 match it {
                     Item::Col(v) | Item::Expr(v) if agg_expr_ahead || subs_in_list => {
-                        vals.push(rebuild_agg_item(&mut map, v, &gfields, fid_ctx, &parse_map)?);
+                        vals.push(rebuild_agg_item(&mut map, v, &gfields, (agg_ctx_ahead, fid_ctx), &parse_map)?);
                     }
                     Item::Col(v) | Item::Expr(v) => {
                         vals.push(rebuild_over_keys(
@@ -17087,7 +17436,7 @@ impl<'a> P<'a> {
         // the statement ORDER BY over windows: (descending, nulls byte,
         // the item's position or the key to compile over the windows)
         let mut win_sort: Vec<(bool, Option<u8>, Result<Val, usize>)> = Vec::new();
-        if self.kw("ORDER") {
+        if !branch && self.kw("ORDER") {
             if !self.kw("BY") {
                 return None;
             }
@@ -17456,84 +17805,8 @@ impl<'a> P<'a> {
                 })
                 .collect::<Option<Vec<_>>>()?
         };
-        // OFFSET n ROW[S] / FETCH FIRST|NEXT n ROW[S] ONLY - the
-        // standard spelling of SKIP and FIRST, same rse clauses in
-        // the same probed order (probed)
-        if matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "OFFSET")
-        {
-            if skip.is_some() {
-                return None;
-            }
-            self.i += 1;
-            let Some(Tok::Int(n)) = self.t.get(self.i) else {
-                return None;
-            };
-            skip = Some(Val::Int(i32::try_from(*n).ok()?));
-            self.i += 1;
-            if !(matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "ROW" || w == "ROWS"))
-            {
-                return None;
-            }
-            self.i += 1;
-        }
-        if self.kw("FETCH") {
-            if first.is_some() {
-                return None;
-            }
-            if !(matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "FIRST" || w == "NEXT"))
-            {
-                return None;
-            }
-            self.i += 1;
-            let Some(Tok::Int(n)) = self.t.get(self.i) else {
-                return None;
-            };
-            first = Some(Val::Int(i32::try_from(*n).ok()?));
-            self.i += 1;
-            if !(matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "ROW" || w == "ROWS"))
-            {
-                return None;
-            }
-            self.i += 1;
-            if !matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "ONLY")
-            {
-                return None;
-            }
-            self.i += 1;
-        }
-        // ROWS m TO n - the legacy row limits: first = (n - m) + 1
-        // and skip = m - 1, both UNFOLDED arithmetic (probed)
-        if self.kw("ROWS") {
-            if first.is_some() || skip.is_some() {
-                return None;
-            }
-            let Some(Tok::Int(m)) = self.t.get(self.i) else {
-                return None;
-            };
-            let m = i32::try_from(*m).ok()?;
-            self.i += 1;
-            if matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "TO") {
-                self.i += 1;
-                let Some(Tok::Int(n)) = self.t.get(self.i) else {
-                    return None;
-                };
-                let n = i32::try_from(*n).ok()?;
-                self.i += 1;
-                first = Some(Val::Add(
-                    Box::new(Val::Sub(
-                        Box::new(Val::Int(n)),
-                        Box::new(Val::Int(m)),
-                    )),
-                    Box::new(Val::Int(1)),
-                ));
-                skip = Some(Val::Sub(
-                    Box::new(Val::Int(m)),
-                    Box::new(Val::Int(1)),
-                ));
-            } else {
-                // ROWS n alone is blr_first n (measured)
-                first = Some(Val::Int(m));
-            }
+        if !branch {
+            self.row_limits(&mut first, &mut skip)?;
         }
         self.skip_for_update()?;
         // WITH LOCK - beside a WHERE, FIRST / SKIP and ORDER BY: GEN_rse
@@ -17671,7 +17944,7 @@ impl<'a> P<'a> {
                 if !matches!(self.t.get(self.i), Some(Tok::RParen)) {
                     return None;
                 }
-            } else if !returning {
+            } else if !returning && !branch {
                 if !matches!(self.t.get(self.i), Some(Tok::Semi)) {
                     return None;
                 }
@@ -23026,6 +23299,7 @@ pub fn compile_default(sql: &str) -> Option<Vec<u8>> {
         local_vars: Vec::new(),
         hidden: Vec::new(),
         insert_src: false,
+        union_branch: false,
         cursor_src: None,
         cursor_columns: Vec::new(),
         var_dscs: Default::default(),
@@ -23148,6 +23422,7 @@ fn compile_computed_in(sql: &str, table: &str) -> Option<Vec<u8>> {
         local_vars: Vec::new(),
         hidden: Vec::new(),
         insert_src: false,
+        union_branch: false,
         cursor_src: None,
         cursor_columns: Vec::new(),
         var_dscs: Default::default(),
@@ -23255,6 +23530,7 @@ pub fn compile_index_condition(sql: &str) -> Option<Vec<u8>> {
         local_vars: Vec::new(),
         hidden: Vec::new(),
         insert_src: false,
+        union_branch: false,
         cursor_src: None,
         cursor_columns: Vec::new(),
         var_dscs: Default::default(),
@@ -23371,6 +23647,7 @@ fn compile_check_inner(sql: &str, table: &str) -> Option<Vec<u8>> {
         local_vars: Vec::new(),
         hidden: Vec::new(),
         insert_src: false,
+        union_branch: false,
         cursor_src: None,
         cursor_columns: Vec::new(),
         var_dscs: Default::default(),
@@ -23704,6 +23981,7 @@ pub fn compile_validation(sql: &str) -> Option<Vec<u8>> {
         local_vars: Vec::new(),
         hidden: Vec::new(),
         insert_src: false,
+        union_branch: false,
         cursor_src: None,
         cursor_columns: Vec::new(),
         var_dscs: Default::default(),
@@ -23879,6 +24157,7 @@ fn compile_trigger_rows_inner(sql: &str, row: bool) -> Option<Vec<u8>> {
         local_vars: Vec::new(),
         hidden: Vec::new(),
         insert_src: false,
+        union_branch: false,
         cursor_src: None,
         cursor_columns: Vec::new(),
         var_dscs: Default::default(),
