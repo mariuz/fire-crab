@@ -120,6 +120,11 @@ pub struct ColumnDef {
     pub charset_id: Option<u8>,
     /// a text BLOB's collation (a CHAR's is the high byte of its ttype)
     pub blob_coll: u8,
+    /// the COLLATE of a DOMAIN column: what RDB$RELATION_FIELDS says and
+    /// what a declaration types itself by. The stored column keeps its
+    /// domain's (measured on 2182: compared, sorted, grouped and indexed by
+    /// that one)
+    pub own_coll: Option<u8>,
     /// NOT NULL - explicit, or implied by PRIMARY KEY membership
     pub not_null: bool,
     /// whether this column's NOT NULL is a COLUMN-level declaration
@@ -1710,6 +1715,118 @@ pub fn alter_table_add_column(
     alter_table_add_columns(file, page_size, table, &[(col.clone(), format_default)])
 }
 
+/// The RDB$FIELDS row `dom` of a column's own type, with its dimensions.
+fn store_own_field(file: &mut crate::Image, page_size: usize, dom: &str, col: &ColumnDef) -> Result<(), String> {
+    let mut field_vals: Vec<(&str, SysVal<'_>)> = vec![
+        ("RDB$FIELD_NAME", SysVal::S(dom)),
+        ("RDB$FIELD_TYPE", SysVal::I(col.field_type as i64)),
+        ("RDB$FIELD_LENGTH", SysVal::I(catalog_field_length(col))),
+        ("RDB$FIELD_SCALE", SysVal::I(col.scale as i64)),
+        ("RDB$SYSTEM_FLAG", SysVal::I(0)),
+        // an auto-domain is owned by the table's owner (no security class)
+        ("RDB$OWNER_NAME", SysVal::S(effective_user())),
+        ("RDB$SCHEMA_NAME", SysVal::S("PUBLIC")),
+    ];
+    if subtype_carried(col.field_type) {
+        // text carries its charset in the DESCRIPTOR sub_type (the ttype) but
+        // RDB$FIELD_SUB_TYPE is 0 for CHAR/VARCHAR (the charset is in
+        // RDB$CHARACTER_SET_ID); numeric keeps its 1/2.
+        let st = catalog_sub_type(col);
+        field_vals.push(("RDB$FIELD_SUB_TYPE", SysVal::I(st)));
+    }
+    if let Some(cl) = col.char_len {
+        field_vals.push(("RDB$CHARACTER_SET_ID", SysVal::I(col.charset_id.unwrap_or(0) as i64)));
+        field_vals.push(("RDB$CHARACTER_LENGTH", SysVal::I(cl as i64)));
+        field_vals.push(("RDB$COLLATION_ID", SysVal::I(collation_of(col))));
+    }
+    if col.field_type == 261 {
+        field_vals.push(("RDB$SEGMENT_LENGTH", SysVal::I(col.segment_length.unwrap_or(80) as i64)));
+        if col.sub_type == 1 {
+            field_vals.push(("RDB$CHARACTER_SET_ID", SysVal::I(col.charset_id.unwrap_or(0) as i64)));
+            field_vals.push(("RDB$COLLATION_ID", SysVal::I(collation_of(col))));
+        }
+    }
+    // a computed column: the verbatim `(expr)` source + compiled BLR +
+    // the result type's precision, exactly as create_table writes them
+    let computed_blobs = match &col.computed {
+        Some(cp) => {
+            let src =
+                dml::insert_blob_cs(file, page_size, 2, &[cp.source.as_bytes().to_vec()], 1, 4)?;
+            let blr = dml::insert_blob(file, page_size, 2, &[cp.blr.clone()], 2)?;
+            Some((src, blr, cp.precision))
+        }
+        None => None,
+    };
+    if let Some((src, blr, precision)) = computed_blobs {
+        field_vals.push(("RDB$COMPUTED_SOURCE", SysVal::B(blob_id_bytes(2, src))));
+        field_vals.push(("RDB$COMPUTED_BLR", SysVal::B(blob_id_bytes(2, blr))));
+        if let Some(precision) = precision {
+            field_vals.push(("RDB$FIELD_PRECISION", SysVal::I(precision as i64)));
+        }
+    } else if let Some(p) = col.precision {
+        // a plain added column's precision, same rule as create_table
+        field_vals.push(("RDB$FIELD_PRECISION", SysVal::I(p as i64)));
+    }
+    if !col.dims.is_empty() {
+        field_vals.push(("RDB$DIMENSIONS", SysVal::I(col.dims.len() as i64)));
+    }
+    sys_insert(file, page_size, "RDB$FIELDS", 2, &field_vals)?;
+    // an ARRAY column's bounds: one RDB$FIELD_DIMENSIONS row per dimension,
+    // exactly as create_table writes them
+    for (dim, (lo, hi)) in col.dims.iter().enumerate() {
+        sys_insert(
+            file,
+            page_size,
+            "RDB$FIELD_DIMENSIONS",
+            21,
+            &[
+                ("RDB$FIELD_NAME", SysVal::S(dom)),
+                ("RDB$DIMENSION", SysVal::I(dim as i64)),
+                ("RDB$LOWER_BOUND", SysVal::I(*lo as i64)),
+                ("RDB$UPPER_BOUND", SysVal::I(*hi as i64)),
+                ("RDB$SCHEMA_NAME", SysVal::S("PUBLIC")),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Every row that reads a column by its field source takes its new one: the
+/// columns of views over it, the parameters declared TYPE OF COLUMN, and the
+/// column's own, whose collation goes.
+fn change_field_source(file: &mut crate::Image, page_size: usize, table: &str, column: &str, from: &str, to: &str) -> Result<(), String> {
+    let rf = |file: &crate::Image, n: &str| sys_fid(file, page_size, "RDB$RELATION_FIELDS", n);
+    let (rel_f, name_f, base_f, src_f) =
+        (rf(file, "RDB$RELATION_NAME")?, rf(file, "RDB$FIELD_NAME")?, rf(file, "RDB$BASE_FIELD")?, rf(file, "RDB$FIELD_SOURCE")?);
+    while let Some(view) = (from != to).then(|| view_selecting_column(file, page_size, table, column)).flatten() {
+        patch_sys_row(
+            file,
+            page_size,
+            "RDB$RELATION_FIELDS",
+            5,
+            |v| text_is(v.get(rel_f), &view) && text_is(v.get(base_f), column) && text_is(v.get(src_f), from),
+            &[("RDB$FIELD_SOURCE", SysVal::S(to))],
+        )?;
+    }
+    for params in ["RDB$PROCEDURE_PARAMETERS", "RDB$FUNCTION_ARGUMENTS"] {
+        let Some(rel) = crate::resolve_relation(file, page_size, params) else { continue };
+        let fid = |n: &str| sys_fid(file, page_size, params, n);
+        let (r, f, s) = (fid("RDB$RELATION_NAME")?, fid("RDB$FIELD_NAME")?, fid("RDB$FIELD_SOURCE")?);
+        let of_column = |v: &[Value]| text_is(v.get(r), table) && text_is(v.get(f), column) && text_is(v.get(s), from);
+        while from != to && find_sys_row_slot(file, page_size, params, rel, of_column).is_some() {
+            patch_sys_row(file, page_size, params, rel, of_column, &[("RDB$FIELD_SOURCE", SysVal::S(to))])?;
+        }
+    }
+    patch_sys_row(
+        file,
+        page_size,
+        "RDB$RELATION_FIELDS",
+        5,
+        |v| text_is(v.get(rel_f), table) && text_is(v.get(name_f), column),
+        &[("RDB$FIELD_SOURCE", SysVal::S(to)), ("RDB$COLLATION_ID", SysVal::Null)],
+    )
+}
+
 /// `ALTER TABLE <table> ADD <a> .., ADD <b> ..` - SEVERAL columns in ONE
 /// statement, under ONE new format (measured on 2196: `ADD A, ADD B, ADD
 /// C` takes the table from format 1 to 2, where three statements take it
@@ -1953,77 +2070,7 @@ pub fn alter_table_add_columns(
         None => format!("RDB${}", next_domain_number(file, page_size)?),
     };
     if domain_source.is_none() {
-    let mut field_vals: Vec<(&str, SysVal<'_>)> = vec![
-        ("RDB$FIELD_NAME", SysVal::S(&dom)),
-        ("RDB$FIELD_TYPE", SysVal::I(col.field_type as i64)),
-        ("RDB$FIELD_LENGTH", SysVal::I(catalog_field_length(col))),
-        ("RDB$FIELD_SCALE", SysVal::I(col.scale as i64)),
-        ("RDB$SYSTEM_FLAG", SysVal::I(0)),
-        // an auto-domain is owned by the table's owner (no security class)
-        ("RDB$OWNER_NAME", SysVal::S(effective_user())),
-        ("RDB$SCHEMA_NAME", SysVal::S("PUBLIC")),
-    ];
-    if subtype_carried(col.field_type) {
-        // text carries its charset in the DESCRIPTOR sub_type (the ttype) but
-        // RDB$FIELD_SUB_TYPE is 0 for CHAR/VARCHAR (the charset is in
-        // RDB$CHARACTER_SET_ID); numeric keeps its 1/2.
-        let st = catalog_sub_type(col);
-        field_vals.push(("RDB$FIELD_SUB_TYPE", SysVal::I(st)));
-    }
-    if let Some(cl) = col.char_len {
-        field_vals.push(("RDB$CHARACTER_SET_ID", SysVal::I(col.charset_id.unwrap_or(0) as i64)));
-        field_vals.push(("RDB$CHARACTER_LENGTH", SysVal::I(cl as i64)));
-        field_vals.push(("RDB$COLLATION_ID", SysVal::I(collation_of(col))));
-    }
-    if col.field_type == 261 {
-        field_vals.push(("RDB$SEGMENT_LENGTH", SysVal::I(col.segment_length.unwrap_or(80) as i64)));
-        if col.sub_type == 1 {
-            field_vals.push(("RDB$CHARACTER_SET_ID", SysVal::I(col.charset_id.unwrap_or(0) as i64)));
-            field_vals.push(("RDB$COLLATION_ID", SysVal::I(collation_of(col))));
-        }
-    }
-    // a computed column: the verbatim `(expr)` source + compiled BLR +
-    // the result type's precision, exactly as create_table writes them
-    let computed_blobs = match &col.computed {
-        Some(cp) => {
-            let src =
-                dml::insert_blob_cs(file, page_size, 2, &[cp.source.as_bytes().to_vec()], 1, 4)?;
-            let blr = dml::insert_blob(file, page_size, 2, &[cp.blr.clone()], 2)?;
-            Some((src, blr, cp.precision))
-        }
-        None => None,
-    };
-    if let Some((src, blr, precision)) = computed_blobs {
-        field_vals.push(("RDB$COMPUTED_SOURCE", SysVal::B(blob_id_bytes(2, src))));
-        field_vals.push(("RDB$COMPUTED_BLR", SysVal::B(blob_id_bytes(2, blr))));
-        if let Some(precision) = precision {
-            field_vals.push(("RDB$FIELD_PRECISION", SysVal::I(precision as i64)));
-        }
-    } else if let Some(p) = col.precision {
-        // a plain added column's precision, same rule as create_table
-        field_vals.push(("RDB$FIELD_PRECISION", SysVal::I(p as i64)));
-    }
-    if !col.dims.is_empty() {
-        field_vals.push(("RDB$DIMENSIONS", SysVal::I(col.dims.len() as i64)));
-    }
-    sys_insert(file, page_size, "RDB$FIELDS", 2, &field_vals)?;
-    // an ARRAY column's bounds: one RDB$FIELD_DIMENSIONS row per dimension,
-    // exactly as create_table writes them
-    for (dim, (lo, hi)) in col.dims.iter().enumerate() {
-        sys_insert(
-            file,
-            page_size,
-            "RDB$FIELD_DIMENSIONS",
-            21,
-            &[
-                ("RDB$FIELD_NAME", SysVal::S(&dom)),
-                ("RDB$DIMENSION", SysVal::I(dim as i64)),
-                ("RDB$LOWER_BOUND", SysVal::I(*lo as i64)),
-                ("RDB$UPPER_BOUND", SysVal::I(*hi as i64)),
-                ("RDB$SCHEMA_NAME", SysVal::S("PUBLIC")),
-            ],
-        )?;
-    }
+        store_own_field(file, page_size, &dom, col)?;
     } // domain_source.is_none() - a user domain's row already exists
 
     let mut rf_vals: Vec<(&str, SysVal<'_>)> = vec![
@@ -2043,8 +2090,9 @@ pub fn alter_table_add_columns(
     // collation is the domain's, as create_table writes it (measured:
     // `alter table tc add z dci` leaves RDB$COLLATION_ID NULL on the
     // engine; this wrote the domain's 3 once the ttype carried it)
-    if domain_source.is_none() {
-        rf_vals.push(("RDB$COLLATION_ID", SysVal::I(collation_of(col))));
+    // ...but where it has one of its own
+    if domain_source.is_none() || col.own_coll.is_some() {
+        rf_vals.push(("RDB$COLLATION_ID", SysVal::I(col.own_coll.map_or_else(|| collation_of(col), i64::from))));
     }
     // the column's DEFAULT lands on its RDB$RELATION_FIELDS row, exactly
     // as create_table puts it, BEFORE the runtime rebuild below re-reads
@@ -4310,6 +4358,30 @@ pub fn alter_table_alter_column_type(
         kept.sub_type = (kept.sub_type & !0xFF) | cs as i16;
         kept.length = if kept.dtype == crate::format::dtype::VARYING { bytes + 2 } else { bytes };
     }
+    // a domain's type: the column reads the domain from now on
+    let to_domain = match new_col.domain.as_deref() {
+        Some(name) => {
+            let name = domain_ref_name(name);
+            let dt = resolve_domain_type(file, page_size, &name).ok_or_else(|| format!("Domain {} is not defined", name))?;
+            if dt.not_null || dt.validation_blr.is_some() || !dt.dims.is_empty() {
+                return Err(format!("the rows of a column changed to domain {} are not checked here", name));
+            }
+            kept = ColumnDef {
+                field_type: dt.field_type,
+                dtype: dt.dtype,
+                length: dt.length,
+                scale: dt.scale,
+                sub_type: dt.sub_type,
+                char_len: dt.char_len,
+                charset_id: dt.charset_id,
+                blob_coll: dt.blob_coll,
+                own_coll: None,
+                ..kept
+            };
+            Some(name)
+        }
+        None => None,
+    };
     let new_col = &kept;
     // the widenings this path always took, or - over a column no index
     // reads, whose stored values the readers PRESENT in the new type
@@ -4414,6 +4486,24 @@ pub fn alter_table_alter_column_type(
         ],
     )?;
 
+    // A COLUMN OF A DOMAIN leaves it - for a field of its own, or for the
+    // domain named - and the domain keeps its type: every other column of
+    // it does (AlterRelationNode::modifyField)
+    let own_field = domain.strip_prefix("RDB$").is_some_and(|n| n.parse::<u64>().is_ok());
+    if to_domain.is_some() || !own_field {
+        let source = match to_domain {
+            Some(name) => name,
+            None => {
+                let name = format!("RDB${}", next_domain_number(file, page_size)?);
+                store_own_field(file, page_size, &name, new_col)?;
+                name
+            }
+        };
+        change_field_source(file, page_size, &table, &col_up, &domain, &source)?;
+        if own_field {
+            delete_parameter_domains(file, page_size, &[domain])?;
+        }
+    } else {
     // --- retype the domain's RDB$FIELDS row in place ------------------
     let f_cols = relation_columns(file, page_size, "RDB$FIELDS");
     let f_fid = |n: &str| f_cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
@@ -4510,6 +4600,7 @@ pub fn alter_table_alter_column_type(
                 },
             )],
         )?;
+    }
     }
 
     // --- rebuild RDB$RUNTIME (the field's length changed) -------------
@@ -6165,10 +6256,10 @@ pub fn create_table(
         // column (its collation is the relation field's own), NULL for a
         // domain column (the collation is the domain's) - probe: an INTEGER
         // built-in column has 0 too, so this is not a text-only attribute
-        if !is_domain {
+        if !is_domain || c.own_coll.is_some() {
             // a text column's collation (the ttype high byte) rides the
             // relation-field row too; a built-in non-text column is 0
-            vals.push(("RDB$COLLATION_ID", SysVal::I(collation_of(c))));
+            vals.push(("RDB$COLLATION_ID", SysVal::I(c.own_coll.map_or_else(|| collation_of(c), i64::from))));
         }
         // a COLUMN-level NOT NULL / DEFAULT lands on the RDB$RELATION_FIELDS
         // row (for a built-in or a domain column alike); a domain column with
@@ -6851,7 +6942,7 @@ fn insert_auto_field_row(file: &mut crate::Image, page_size: usize, source: &str
     if let Some(cl) = c.char_len {
         vals.push(("RDB$CHARACTER_SET_ID", SysVal::I(c.charset_id.unwrap_or(0) as i64)));
         vals.push(("RDB$CHARACTER_LENGTH", SysVal::I(cl as i64)));
-        vals.push(("RDB$COLLATION_ID", SysVal::I(0)));
+        vals.push(("RDB$COLLATION_ID", SysVal::I(collation_of(c))));
     }
     if c.field_type == 261 {
         vals.push(("RDB$SEGMENT_LENGTH", SysVal::I(80)));
@@ -7108,6 +7199,7 @@ pub fn source_column(
     let (precision, segment_length, computed, sub_one) = row?;
     let def = ColumnDef {
         blob_coll: dt.blob_coll,
+        own_coll: None,
         name: field.to_string(),
         field_type: dt.field_type,
         dtype: dt.dtype,
@@ -7450,7 +7542,8 @@ fn restore_view_with(
         // a base table's columns follow
         let is_text = resolve_domain_type(file, page_size, &f.source)
             .map_or(false, |d| matches!(d.field_type, 14 | 37));
-        let created_with = is_text.then(|| i64::from(domain_collation_id(file, page_size, &f.source).unwrap_or(0)));
+        // (a created expression column's is its field's alone)
+        let created_with = (is_text && !expr).then(|| i64::from(domain_collation_id(file, page_size, &f.source).unwrap_or(0)));
         if let Some(co) = f.collation.unwrap_or(created_with) {
             fvals.push(("RDB$COLLATION_ID", SysVal::I(co)));
         }
@@ -12134,9 +12227,8 @@ fn catalog_field_list(
     else {
         return Err("RDB$RELATION_FIELDS is missing a column this needs".into());
     };
-    let rf_coll = rf_fid("RDB$COLLATION_ID");
-    // (field id, its domain, the collation the COLUMN names)
-    let mut members: Vec<(usize, String, Option<i16>)> = Vec::new();
+    // (field id, its domain)
+    let mut members: Vec<(usize, String)> = Vec::new();
     walk_rows(file, page_size, 5, rf_descs, |vals| {
         if text(vals.get(rf_rel)).as_deref() != Some(table) {
             return;
@@ -12144,11 +12236,7 @@ fn catalog_field_list(
         let (Some(Value::Int(id)), Some(src)) = (vals.get(rf_id), text(vals.get(rf_src))) else {
             return;
         };
-        let coll = match rf_coll.and_then(|f| vals.get(f)) {
-            Some(Value::Int(c)) => Some(*c as i16),
-            _ => None,
-        };
-        members.push((*id as usize, src, coll));
+        members.push((*id as usize, src));
     });
     // FIELD-ID ORDER, whatever order the catalog rows sit in: a format's
     // descriptors are indexed by field id, and a gbak-restored table
@@ -12182,7 +12270,7 @@ fn catalog_field_list(
     let mut sources: Vec<(String, (u8, u16, i8, i16, bool))> = Vec::new();
     walk_rows(file, page_size, 2, f_descs, |vals| {
         let Some(fname) = text(vals.get(fn_f)) else { return };
-        if !members.iter().any(|(_, s, _)| *s == fname) {
+        if !members.iter().any(|(_, s)| *s == fname) {
             return;
         }
         let int_at = |i: Option<usize>| -> i64 {
@@ -12240,16 +12328,14 @@ fn catalog_field_list(
     // does: the walk is by OFFSET, so a missing descriptor would shift
     // every column after it
     let mut out = vec![(crate::format::dtype::SHORT, 2u16, 0i8, 0i16, false); width];
-    for (id, src, coll) in &members {
-        let mut f = sources
+    for (id, src) in &members {
+        // (its collation is the field's: one the COLUMN names is the
+        // catalog's alone - [ColumnDef::own_coll])
+        let f = sources
             .iter()
             .find(|(n, _)| n == src)
             .map(|(_, f)| *f)
             .ok_or_else(|| format!("no RDB$FIELDS row for {src}"))?;
-        // `COLLATE` on the column wins over its domain's
-        if let (Some(c), crate::format::dtype::TEXT | crate::format::dtype::VARYING) = (coll, f.0) {
-            f.3 = (f.3 & 0xFF) | (c << 8);
-        }
         out[*id] = f;
     }
     Ok(out)
@@ -16557,6 +16643,8 @@ pub fn create_procedure_with_id(
             }
             if let Some((r, f)) = &p.decl.column {
                 prm_vals.push(("RDB$RELATION_NAME", SysVal::S(r)));
+                let system = ["RDB$", "MON$", "SEC$"].iter().any(|p| r.starts_with(p));
+                prm_vals.push(("RDB$RELATION_SCHEMA_NAME", SysVal::S(if system { "SYSTEM" } else { "PUBLIC" })));
                 prm_vals.push(("RDB$FIELD_NAME", SysVal::S(f)));
             }
             if let Some((pk, _)) = package {
@@ -17861,6 +17949,8 @@ pub fn restore_carried_function(
         ];
         if let Some((r, f)) = &a.decl.column {
             avals.push(("RDB$RELATION_NAME", SysVal::S(r)));
+                let system = ["RDB$", "MON$", "SEC$"].iter().any(|p| r.starts_with(p));
+                avals.push(("RDB$RELATION_SCHEMA_NAME", SysVal::S(if system { "SYSTEM" } else { "PUBLIC" })));
             avals.push(("RDB$FIELD_NAME", SysVal::S(f)));
         }
         if a.mech >= 0 {
@@ -18997,6 +19087,7 @@ mod tests {
     fn col_nn(name: &str, at: Option<usize>) -> ColumnDef {
         ColumnDef {
             blob_coll: 0,
+            own_coll: None,
             name: name.to_string(),
             field_type: 8,
             dtype: 8,

@@ -1,0 +1,25 @@
+create table t (id int, i varchar(5) character set iso8859_1 collate es_es_ci_ai, j varchar(5) character set iso8859_1, u varchar(5) character set utf8 collate unicode_ci, v varchar(5) character set utf8, n varchar(5));commit;
+insert into t values (1,'a','B','a', 'B','B'); insert into t values (2,'B','b','B','b%','b'); insert into t values (3,'b_','B!_','b_','B!_','x');insert into t values (4,null,null,null,null,null);commit;
+select id, iif(i like j,1,0) a, iif(j like i,1,0) b, iif(u like v,1,0) c, iif(v like u,1,0) d, iif(u like 'B%',1,0) e, iif(i like 'B!_' escape '!',1,0) f, iif(v collate unicode_ci like v,1,0) g, iif(u like v escape '!',1,0) h from t;
+select id from t where i like j; select id from t where j like i;select id from t where u like v; select id from t where v like u; select id from t where not u like v;
+select id from t where u like v escape '!';
+select id from t where v like v collate unicode_ci;
+select id from t where 'b' like u;
+select id, iif('b' like u,1,0) from t;
+select id from t where u like lower(v)||'%';
+select x.id,y.id from t x join t y on x.u like y.v order by 1,2;
+select id from t where exists (select 1 from t y where y.v like t.u) order by 1;
+select id from t where i like u;
+select id from t where u like n;
+select id, iif(u like n,1,0) from t;
+set term ^; create procedure p returns (a int, b int) as declare x varchar(5) character set utf8 collate unicode_ci = 'B'; begin a = iif(x like 'b%',1,0); b = iif(x like '_' ,1,0); suspend; if (x like 'b') then a = 7; suspend; end^ set term ;^
+select * from p;
+create table cu (a varchar(5) character set iso8859_1 collate de_de, b computed by (a), c computed by (a||'x'), d computed by (upper(a)), e computed by (a collate fr_fr), f computed by (substring(a from 1 for 2)), g computed by (coalesce(a, 'z')), h computed by (cast(a as varchar(7) character set iso8859_1)), i computed by ((a||'x') collate es_es), j computed by (trim(a)), k varchar(4) character set iso8859_1 collate pt_br computed by (a));
+commit;
+select rf.rdb$field_name, rf.rdb$collation_id, f.rdb$collation_id, f.rdb$character_set_id from rdb$relation_fields rf join rdb$fields f on f.rdb$field_name=rf.rdb$field_source where rf.rdb$relation_name='CU' order by 1;
+insert into cu(a) values ('x');
+select * from cu;
+select id from t where u starting with lower(v); select id from t where u starting with v; select id from t where i containing j; select id from t where u containing v; select id from t where u containing n; select id from t where u starting with n;
+insert into t values (7,_iso8859_1 x'e9',_iso8859_1 x'c9',_utf8 x'c3a9',_utf8 x'c389',_utf8 x'c389'); commit;
+select id from t where u like v; select id from t where i like j; select id from t where v like u; select id from t where u starting with v; select id from t where u containing v;
+select id from t where u like n; select id from t where u containing n; select id from t where u starting with n; select id, iif(u like n,1,0) from t;

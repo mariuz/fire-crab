@@ -4697,10 +4697,17 @@ impl<'a> P<'a> {
         };
         let cn = cn.clone();
         self.i += 1;
-        let Val::Field(ctx, name) = &v else {
-            return None;
+        UNDER_COLLATE.with(|u| u.set(true));
+        let d = match &v {
+            Val::Field(ctx, name) => self.field_dsc(*ctx, name),
+            // (a literal of no set of its own is in the attachment's)
+            Val::Str(_) | Val::Null => None,
+            // any other text is cast to the type it has (measured:
+            // `UPPER(W) COLLATE X` is `83 26 35 01 08 00 <upcase>`)
+            _ => self.union_branch_dsc(&v).filter(|k| matches!(k, BranchDsc::Text { .. })).and_then(branch_dsc_to_dsc),
         };
-        let d = self.field_dsc(*ctx, name)?;
+        UNDER_COLLATE.with(|u| u.set(false));
+        let d = d?;
         let (text, len, cs) = match d {
             Dsc::TextCs(l, cs) => (true, l, cs),
             Dsc::VaryingCs(l, cs) => (false, l, cs),
@@ -12686,6 +12693,8 @@ pub enum Written {
 }
 
 thread_local! {
+    /// the operand of a COLLATE is being typed ([P::val_collated])
+    static UNDER_COLLATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// the DOMAINS a declaration may name, with their types - set by
     /// the caller as the catalog is ([set_domains])
     static DOMAINS: std::cell::RefCell<Vec<(String, TypeSpec)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -21743,7 +21752,14 @@ fn catalog_type(rel: &str, col: &str) -> Option<Dsc> {
         let c = c.borrow();
         let (_, cols) = c.iter().find(|(r, _)| r == rel)?;
         let (_, t) = cols.iter().find(|(x, _)| x == col)?;
-        t.map(|t| t.dsc())
+        // (a COLLATE after it replaces a column's own collation)
+        t.map(|t| t.dsc()).or_else(|| {
+            let t = COLLATED_COLUMNS.with(|c| {
+                let under = UNDER_COLLATE.with(|u| u.get());
+                c.borrow().iter().filter(|_| under).find(|(r, n, _)| r == rel && n == col).map(|(_, _, t)| *t)
+            })?;
+            Some(TypeSpec { charset: t.charset.map(|c| c & 0xFF), ..t }.dsc())
+        })
     })
 }
 

@@ -1,0 +1,10 @@
+create table tg (a integer); insert into tg values (3); insert into tg values (4); commit;
+select x from (select 1+1 x from tg group by 1);
+select x from (select a+1 x from tg group by 1);
+select x, c from (select 1+1 x, count(*) c from tg group by 1);
+select x from (select 1+1 x from tg group by 1+1);
+select x from (select distinct 1+1 x from tg); select x from (select 1+1 x, a from tg group by 1, 2);
+create view v as select 1+1 x from tg group by 1; commit; select x from v;
+with c as (select 7 x from tg group by 1) select x+1 from c; select (select 7 from tg group by 1) from rdb$database; select 1 from tg where 7 in (select 7 from tg group by 1);
+select decode(1,1,'a','bcd') x from rdb$database group by 1; select 'a' x from rdb$database group by 1; select x from (select 1+1 x from rdb$database group by 1);select x||'|' from (select 'a' x from rdb$database group by 1);select x||'|' from (select case 1 when 1 then 'a' end x from rdb$database group by 1);
+select x from (select iif(1=1,'a','bcd') x from rdb$database group by 1); select x from (select decode(1,1,5,6) x from rdb$database group by 1); select x from (select decode(1,1,5,6) x, count(*) c from rdb$database group by 1); select x from (select upper('a') x from rdb$database group by 1);

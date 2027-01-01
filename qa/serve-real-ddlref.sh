@@ -370,7 +370,7 @@ refused "7 cast to a CHECKed domain (the hunt's member) - recorded" "SELECT CAST
 refused "7 cast to a CHECKed domain, failing - recorded" "SELECT CAST(-5 AS D_POS) FROM RDB\$DATABASE;" "CAST|Statement failed, SQLSTATE = 42000|validation error for CAST, value \"-5\""
 refused "7 cast NULL to a NOT NULL domain - recorded" "SELECT CAST(NULL AS D_NN) FROM RDB\$DATABASE;" "CAST|Statement failed, SQLSTATE = 42000|validation error for CAST, value \"*** null ***\""
 pin "7 cast to a collated domain (recorded until v0.5.76)" "SELECT CAST('A' AS D_CI) FROM RDB\$DATABASE;" "CAST|A"
-refused "7 a domain column with a COLLATE override - recorded" "CREATE TABLE Q4 (V D_VC COLLATE UNICODE_CI); COMMIT; SELECT COUNT(*) FROM RDB\$RELATIONS WHERE RDB\$RELATION_NAME = 'Q4';" "COUNT|1"
+pin "7 a domain column with a COLLATE override (recorded until v0.5.101)" "CREATE TABLE Q4 (V D_VC COLLATE UNICODE_CI); COMMIT; SELECT COUNT(*) FROM RDB\$RELATIONS WHERE RDB\$RELATION_NAME = 'Q4';" "COUNT|1"
 
 echo "--- 8. RECORDED: STILL REFUSED"
 pin "8 insert under an expression index (promoted 2026-10-05, serve-real-exprindex.sh)" "INSERT INTO EX1 VALUES ('abc'); SELECT * FROM EX1; ROLLBACK;" "B|abc"

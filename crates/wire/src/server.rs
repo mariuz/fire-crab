@@ -10396,19 +10396,21 @@ fn restore_column_def(
     };
     Ok(fire_crab_ods::ddl::ColumnDef {
         blob_coll: match c.field_type {
-            261 => c.collation.or(facts.and_then(|f| f.collation)).unwrap_or(0) as u8,
+            261 => c.collation.filter(|_| c.domain.is_none()).or(facts.and_then(|f| f.collation)).unwrap_or(0) as u8,
             _ => 0,
         },
+        own_coll: c.collation.filter(|_| c.domain.is_some()).and_then(|n| u8::try_from(n).ok()),
         name: c.name.clone(),
         field_type: c.field_type as i16,
         dtype: dt,
         length,
         scale: c.scale,
         // a text column's is its ttype: the domain's set, and the collation
-        // of the column itself where it has one
+        // of the column itself where its type is its own ([own_coll] where
+        // it is a domain's)
         sub_type: if matches!(c.field_type, 14 | 37) {
             let cs = facts.and_then(|f| f.charset).unwrap_or(0);
-            let coll = c.collation.or(facts.and_then(|f| f.collation)).unwrap_or(0);
+            let coll = c.collation.filter(|_| c.domain.is_none()).or(facts.and_then(|f| f.collation)).unwrap_or(0);
             (cs | (coll << 8)) as i16
         } else {
             c.sub_type
@@ -14466,6 +14468,19 @@ struct JoinProbe {
 struct ProbeKey {
     out_pos: usize,
     outer: Expr,
+    /// what the side's rows are hashed by where it is not the column
+    /// itself: its [Expr::CollKey], `outer` being one of the same collation
+    weighed: Option<Expr>,
+}
+
+impl ProbeKey {
+    /// The value one of the side's own rows is hashed by.
+    fn of_side<'a>(&self, row: &'a [Value]) -> Option<std::borrow::Cow<'a, Value>> {
+        match &self.weighed {
+            None => row.get(self.out_pos).map(std::borrow::Cow::Borrowed),
+            Some(e) => e.eval(row).ok().map(std::borrow::Cow::Owned),
+        }
+    }
 }
 
 /// What one outer row's probe yields.
@@ -14769,14 +14784,13 @@ struct KeyHash {
 /// materialised inner): the same store, the same buckets.
 fn build_join_key_hash_from_rows(rows: &[Vec<Value>], keys: &[ProbeKey]) -> Option<KeyHash> {
     let [key] = keys else { return None };
-    // the rows are the SIDE's, so the key is its OUTPUT column - the
-    // only number a [ProbeKey] carries
-    let fid = key.out_pos;
     let mut buckets: std::collections::HashMap<JoinKey, Vec<u64>> = std::collections::HashMap::new();
     let mut store = crate::extsort::RowStore::new();
     let mut kind: Option<KeyKind> = None;
     for r in rows {
-        let v = r.get(fid)?;
+        // (the rows are the SIDE's, so the key is its OUTPUT column - the
+        // only number a [ProbeKey] carries)
+        let v = &*key.of_side(r)?;
         match join_key(v) {
             Some((kk, k)) => {
                 match kind {
@@ -14799,7 +14813,6 @@ fn build_join_key_hash(right: &RowSource, db: &Database, keys: &[ProbeKey]) -> R
     // `right` yields the SIDE's rows - a derived side's are its select
     // list's, materialised from its own plan - so the key is its OUTPUT
     // column, and nothing about the base is needed to hash them
-    let fid = key.out_pos;
     let mut buckets: std::collections::HashMap<JoinKey, Vec<u64>> =
         std::collections::HashMap::new();
     let mut store = crate::extsort::RowStore::new();
@@ -14809,10 +14822,11 @@ fn build_join_key_hash(right: &RowSource, db: &Database, keys: &[ProbeKey]) -> R
     // into its key's bucket. A key the hash cannot serve (a mixed family,
     // a non-hashable column) abandons the hash, and the caller scans.
     right.for_each(db, &mut |r| {
-        let Some(v) = r.get(fid) else {
+        let Some(v) = key.of_side(&r) else {
             hashable = false;
             return Ok(Flow::Stop);
         };
+        let v = &*v;
         match join_key(v) {
             Some((kk, k)) => {
                 match kind {
@@ -28400,10 +28414,13 @@ fn ddl_def_charset_error(def: &str, db: &Database) -> Option<Vec<StatusItem>> {
     if numeric {
         return Some(datatype(StatusItem::Gds(GDS_COLLATION_REQUIRES_TEXT), None));
     }
-    if !text || head == "BLOB" {
+    let image = db.bytes();
+    if !text && cs.is_none() {
+        // (a domain's collations are its own set's)
+        cs = Some(fire_crab_ods::ddl::domain_charset_id(&image, db.page_size, head.trim_matches('"'))? as u8);
+    } else if !text || head == "BLOB" {
         return None;
     }
-    let image = db.bytes();
     let cs = cs.unwrap_or_else(|| db_default_charset(&image, db.page_size));
     let cs_name = charset_id_name(cs)?;
     let schema = match fire_crab_ods::ddl::collation_lookup(&image, db.page_size, coll) {
@@ -29472,6 +29489,7 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
     let col = |field_type: i16, dt: u8, length: u16, scale: i8, sub_type: i16, char_len: Option<u16>| {
         Some(fire_crab_ods::ddl::ColumnDef {
             blob_coll: 0,
+            own_coll: None,
             name: name.to_string(),
             field_type,
             dtype: dt,
@@ -29509,6 +29527,7 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
     let decfloat = |field_type: i16, dt: u8, length: u16, precision: i16| {
         Some(fire_crab_ods::ddl::ColumnDef {
             blob_coll: 0,
+            own_coll: None,
             name: name.to_string(),
             field_type,
             dtype: dt,
@@ -29597,7 +29616,21 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
     }
     // The COLLATE id (against the resolved charset); an unknown/user
     // collation refuses (a later slice), so the catalog never lies about it.
+    // (a DOMAIN's is over the domain's set)
+    let own_coll = match (&coll_name, cs) {
+        // (where the grammar has it: last)
+        (Some(n), None) if tail_coll.is_some() && !ty.contains('(') => {
+            let planned = PLAN_IMAGE.with(|c| c.borrow().clone());
+            let set = planned.and_then(|(image, ps)| fire_crab_ods::ddl::domain_charset_id(&image, ps, ty.trim_matches('"')));
+            match set {
+                Some(set) => Some(collation_name_id(u8::try_from(set).ok()?, n)?),
+                None => None,
+            }
+        }
+        _ => None,
+    };
     let coll: u8 = match &coll_name {
+        _ if own_coll.is_some() => 0,
         // a COLLATE with no CHARACTER SET resolves against the DATABASE's
         // default set ([DDL_DB_CS]); [apply_db_charset] then fills the low
         // byte, keeping this high one
@@ -29616,6 +29649,7 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
         let length = if dt == dtype::VARYING { bytes + 2 } else { bytes };
         Some(fire_crab_ods::ddl::ColumnDef {
             blob_coll: 0,
+            own_coll: None,
             name: name.to_string(),
             field_type,
             dtype: dt,
@@ -29698,6 +29732,7 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
             };
             Some(fire_crab_ods::ddl::ColumnDef {
                 blob_coll: if sub_type == 1 { coll } else { 0 },
+                own_coll: None,
                 name: name.to_string(),
                 field_type: 261,
                 dtype: dtype::BLOB,
@@ -29765,6 +29800,7 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
             let dom = q.to_string(); // quoted: `ods::ddl` keeps its case
             Some(fire_crab_ods::ddl::ColumnDef {
                 blob_coll: 0,
+                own_coll: None,
                 name: name.to_string(),
                 field_type: 0,
                 dtype: 0,
@@ -29789,6 +29825,7 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
         }
         (dom, []) if ident_ok(dom) => Some(fire_crab_ods::ddl::ColumnDef {
             blob_coll: 0,
+            own_coll: None,
             name: name.to_string(),
             field_type: 0,
             dtype: 0,
@@ -29813,8 +29850,12 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
         _ => None,
     };
     let mut built = built?;
+    if built.domain.is_some() && coll_name.is_some() && own_coll.is_none() {
+        return None; // (a domain of no text, or none)
+    }
     built.default = default_parsed;
     built.identity = identity_parsed;
+    built.own_coll = own_coll;
     Some((built, key))
 }
 
@@ -29969,6 +30010,7 @@ fn numeric_col(
     };
     Some(fire_crab_ods::ddl::ColumnDef {
         blob_coll: 0,
+        own_coll: None,
         // the name arrives CANONICAL from [parse_column_def]
         // ([scan_canon_ref]) and every other arm keeps it as it is;
         // this one folded, so `CREATE TABLE T ("n" NUMERIC(5,2))`
@@ -36164,6 +36206,7 @@ fn query_col_to_coldef(c: &ProjCol) -> Option<fire_crab_ods::ddl::ColumnDef> {
         let base = projcol_to_coldef(&ProjCol { sql_type: 496, ..c.clone() }, "")?;
         Some(fire_crab_ods::ddl::ColumnDef {
             blob_coll: 0,
+            own_coll: None,
             field_type,
             dtype: dt,
             length,
@@ -36310,6 +36353,20 @@ fn coldef_type_sql(c: &fire_crab_ods::ddl::ColumnDef) -> Option<String> {
     })
 }
 
+/// The descriptor a column being created will have, a domain's its domain's
+/// with the collation the column names.
+fn late_column_desc(db: &Database, c: &fire_crab_ods::ddl::ColumnDef) -> Option<Descriptor> {
+    let Some(name) = c.domain.as_deref().filter(|_| c.dtype == 0) else {
+        return Some(fire_crab_ods::ddl::column_descriptor(c));
+    };
+    let mut d = domain_descriptor(db, name)?;
+    let of_domain = || u8::try_from(fire_crab_ods::ddl::domain_collation_id(&db.bytes(), db.page_size, name)?).ok();
+    if let (dtype::TEXT | dtype::VARYING, Some(own)) = (d.dtype, c.own_coll.or_else(of_domain)) {
+        d.sub_type = (d.sub_type & 0xFF) | i16::from(own) << 8;
+    }
+    Some(d)
+}
+
 /// A computed column's field, typed from the DESCRIBE of its expression
 /// (`pc`) or from its DECLARED type: a declared one keeps its type (a text
 /// the database's default set, an integer or DECFLOAT its precision); an
@@ -36321,6 +36378,7 @@ fn computed_col_type(
     name: &str,
     declared: Option<fire_crab_ods::ddl::ColumnDef>,
     dflt: u8,
+    descs: &[Descriptor],
     tr: &dyn Fn(&str),
 ) -> Option<(fire_crab_ods::ddl::ColumnDef, bool)> {
     let Some(mut col) = projcol_to_coldef(pc, name) else { tr(&format!("{}: sqltype {} has no column type", name, pc.sql_type)); return None };
@@ -36329,6 +36387,14 @@ fn computed_col_type(
     // read casts to the field ([computed_field_target])
     if matches!(col.dtype, dtype::TEXT | dtype::VARYING) && col.sub_type == 0 {
         col.sub_type = i16::from(col.charset_id.unwrap_or(0));
+    }
+    // (and its collation, where a COLLATE gave it one)
+    let coll = pc.expr.as_ref().and_then(|e| value_icu_coll(e, descs).ok().flatten())
+        .or_else(|| u16::try_from(pc.sub_type).ok().filter(|t| t >> 8 != 0));
+    if let (dtype::TEXT | dtype::VARYING, Some(tt)) = (col.dtype, coll) {
+        if tt & 0xFF == col.sub_type as u16 {
+            col.sub_type = tt as i16;
+        }
     }
     let typed_decl = declared.is_some();
     if let Some(dc) = declared {
@@ -36519,7 +36585,15 @@ fn plan_create_table_late(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec
             }
             return None;
         };
-        nulls.push(format!("CAST(NULL AS {}) AS \"{}\"", ty, c.name.replace('"', "\"\"")));
+        // (a collated column's expressions are of its collation)
+        let desc = late_column_desc(d, c);
+        let coll = match desc.as_ref().map(|d| (d.dtype, d.sub_type)) {
+            Some((dtype::TEXT | dtype::VARYING, tt)) if tt >> 8 != 0 => {
+                icu_coll_name(tt as u16).map(|n| format!(" COLLATE {}", render_canon_ref(&n))).unwrap_or_default()
+            }
+            _ => String::new(),
+        };
+        nulls.push(format!("CAST(NULL AS {}){} AS \"{}\"", ty, coll, c.name.replace('"', "\"\"")));
     }
     let tr = |why: &str| {
         if std::env::var("FC_SRV_TRACE").is_ok() {
@@ -36535,6 +36609,7 @@ fn plan_create_table_late(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec
             0 => "NULL AS \" \"".to_string(),
             _ => nulls[..at].join(", "),
         };
+        let before_descs: Vec<Descriptor> = typed[..at].iter().map(|c| late_column_desc(d, c)).collect::<Option<_>>()?;
         // the derived table carries the new table's name, so a subquery
         // correlated to it (`WHERE D.PID = TMAIN.ID`) resolves
         let probe = format!(
@@ -36552,15 +36627,12 @@ fn plan_create_table_late(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec
             tr(&format!("{} not described: {}", name, probe));
             return None;
         };
-        let (mut col, typed_decl) = computed_col_type(&pc, &name, declared, dflt, &tr)?;
+        let (mut col, typed_decl) = computed_col_type(&pc, &name, declared, dflt, &before_descs, &tr)?;
         // the columns typed so far, for a CASE / IIF over them to unify
         let typed_cat: Vec<(String, Option<fire_crab_dsql::TypeSpec>)> = typed[..at]
             .iter()
             .map(|c| {
-                let desc = match c.domain.as_deref() {
-                    Some(dn) if c.dtype == 0 => domain_descriptor(d, dn),
-                    _ => Some(fire_crab_ods::ddl::column_descriptor(c)),
-                };
+                let desc = late_column_desc(d, c);
                 (c.name.clone(), desc.as_ref().and_then(dsql_type_spec_of_desc))
             })
             .collect();
@@ -36570,6 +36642,13 @@ fn plan_create_table_late(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec
         known.retain(|(t, _)| *t != table_name);
         known.push((table_name.clone(), typed_cat));
         fire_crab_dsql::set_catalog_typed(known);
+        let collated = typed[..at].iter().map(|c| &c.name).zip(before_descs).filter(|(_, d)| {
+            matches!(d.dtype, dtype::TEXT | dtype::VARYING) && d.sub_type >> 8 != 0
+        });
+        fire_crab_dsql::set_collated_columns(collated.filter_map(|(n, d)| {
+            let plain = dsql_type_spec_of_desc(&Descriptor { sub_type: d.sub_type & 0xFF, ..d })?;
+            Some((table_name.clone(), n.clone(), fire_crab_dsql::TypeSpec { charset: Some(d.sub_type as u16), ..plain }))
+        }).collect());
         fire_crab_dsql::set_trigger_functions(plain_function_arities(db));
         let blr = with_routine_default_cs(|| fire_crab_dsql::compile_computed_over(&format!("COMPUTED BY {}", src), &table_name));
         fire_crab_dsql::set_trigger_functions(Vec::new());
@@ -36932,6 +37011,7 @@ fn plan_create_table(sql: &str, db: Option<&Database>) -> Option<(Plan, Vec<Desc
             computed_items.push((col_i, src.clone()));
             cols.push(fire_crab_ods::ddl::ColumnDef {
                 blob_coll: 0,
+                own_coll: None,
                 name: cname,
                 field_type: 0,
                 dtype: 0,
@@ -39935,7 +40015,22 @@ fn plan_create_checked_view(sql: &str, body: &str, written: &str, db: &Option<Da
 }
 
 fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
-    plan_create_view_as(sql, db, false).or_else(|| plan_create_view_as(sql, db, true))
+    let mut made = plan_create_view_as(sql, db, false).or_else(|| plan_create_view_as(sql, db, true))?;
+    let colls = VIEW_COLLS.with(|c| c.take());
+    if let Plan::CreateView { fields, .. } = &mut made.0 {
+        for (f, tt) in fields.iter_mut().zip(colls) {
+            if let Some(col) = f.expr.as_mut().filter(|c| c.char_len.is_some() && c.charset_id == Some(tt as u8)) {
+                col.sub_type = tt as i16;
+            }
+        }
+    }
+    Some(made)
+}
+
+thread_local! {
+    /// The text types of the columns of the view being written, each with
+    /// the collation its value carries: what its field is stored with.
+    static VIEW_COLLS: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// (`by_compiler`: a SELECT the planner has no reading of, its columns as the
@@ -39991,6 +40086,7 @@ fn plan_create_view_as(sql: &str, db: &Option<Database>, by_compiler: bool) -> O
     let spelled = rewrite_alt_literals(planned, None);
     let planned = spelled.as_deref().unwrap_or(planned);
     let _funcs = ViewFuncs::set(db);
+    let mut colls = None;
     let out_cols = if by_compiler {
         STORED_CAST_CS.with(|c| c.set(db.as_ref().map(db_default_cs)));
         let described = with_routine_default_cs(|| describe_compiled(&strip_public_qualifiers(planned), db));
@@ -40017,8 +40113,10 @@ fn plan_create_view_as(sql: &str, db: &Option<Database>, by_compiler: bool) -> O
             tr(&format!("no output columns of {}", plan_kind(&plan)));
             return None;
         }
+        colls = Some(plan_coll_cols(&plan, &out_cols));
         out_cols
     };
+    VIEW_COLLS.with(|c| *c.borrow_mut() = colls.unwrap_or_else(|| coll_cols(&out_cols)));
     // THE COLUMN NAMES ARE CHECKED WHEN THE VIEW IS WRITTEN, with a -607
     // (measured on 2182, `qa/serve-real-dmlcheck.sh`): a column list of
     // the wrong length is "number of columns does not match select list"
@@ -40740,6 +40838,7 @@ fn projcol_to_coldef(c: &ProjCol, name: &str) -> Option<fire_crab_ods::ddl::Colu
     let sub_type = if matches!(t, 500 | 496 | 580 | 32752) && c.scale != 0 && sub_type == 0 { 1 } else { sub_type };
     Some(ColumnDef {
         blob_coll: 0,
+        own_coll: None,
         name: name.to_string(),
         field_type,
         dtype: dt,
@@ -43920,6 +44019,7 @@ fn plan_add_computed_inferred(
     let (field_type, dt, length, precision) = infer_computed_type(&expr, &field_rank)?;
     let col = fire_crab_ods::ddl::ColumnDef {
         blob_coll: 0,
+        own_coll: None,
         name: cname.to_string(),
         field_type,
         dtype: dt,
@@ -44006,7 +44106,8 @@ fn plan_add_computed_described_as(
             tr(&format!("{cname} was {was:?}"));
         }
     }
-    let (col, typed_decl) = computed_col_type(&pc, &cname, declared, dflt, &tr)?;
+    let stored = d.relation_meta(table).and_then(|m| Some(m.formats.last()?.1.clone())).unwrap_or_default();
+    let (col, typed_decl) = computed_col_type(&pc, &cname, declared, dflt, &stored, &tr)?;
     fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, &probe));
     fire_crab_dsql::set_trigger_functions(plain_function_arities(db));
     let blr = with_routine_default_cs(|| fire_crab_dsql::compile_computed_over(&format!("COMPUTED BY {}", src), table));
@@ -44360,6 +44461,9 @@ fn plan_alter_table_alter_type(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     let column = canon_ident(mid)?;
     let datatype = s[type_kw + "TYPE".len()..].trim();
     let (new_col, _col_key) = parse_column_def(&format!("C {}", datatype))?;
+    if new_col.own_coll.is_some() {
+        return None; // (the grammar has no COLLATE beside a domain here)
+    }
     Some((
         Plan::AlterColumnType { table, column, col: new_col },
         Vec::new(),
@@ -62225,6 +62329,16 @@ fn build_join_access(
     let base = base.filter(|(src, ..)| bare(&src.table));
     let inner_col = |e: &Expr| match e {
         Expr::Col(fid) if *fid >= offset => Some(*fid - offset),
+        // (two texts compared under a collation are two of its keys, and
+        // are hashed by them - never by an index here)
+        Expr::CollKey(e, _) => match **e {
+            Expr::Col(fid) if fid >= offset => Some(fid - offset),
+            _ => None,
+        },
+        _ => None,
+    };
+    let collation = |e: &Expr| match e {
+        Expr::CollKey(_, tt) => Some(*tt),
         _ => None,
     };
     let outer_only = |e: &Expr| !expr_reads(e, &|fid| fid >= offset);
@@ -62241,6 +62355,9 @@ fn build_join_access(
         match t {
             Term::ExprCond(c) => {
                 let Cond2::Cmp(a, Cmp::Eq, b) = c.as_ref() else { return None };
+                if collation(a) != collation(b) {
+                    return None;
+                }
                 let (outer, fid) = match (inner_col(a), inner_col(b)) {
                     (Some(fid), None) if outer_only(b) => ((**b).clone(), fid),
                     (None, Some(fid)) if outer_only(a) => ((**a).clone(), fid),
@@ -62350,7 +62467,13 @@ fn build_join_access(
             // the outer's family when it can be TOLD - a plain column (from
             // the accumulated descriptors), an integer or a text literal; an
             // expression or a coercion is None (unknown).
+            let weighed = collation(&outer_expr).map(|tt| Expr::CollKey(Box::new(Expr::Col(out_pos)), tt));
             let outer_family = match &outer_expr {
+                Expr::CollKey(e, _) => match **e {
+                    Expr::Col(fid) => outer_descs.get(fid).and_then(desc_family),
+                    Expr::Str(_) => Some(KeyKind::Text),
+                    _ => None,
+                },
                 Expr::Col(fid) => outer_descs.get(*fid).and_then(desc_family),
                 Expr::Int(_) => Some(KeyKind::Int),
                 Expr::Str(_) => Some(KeyKind::Text),
@@ -62366,14 +62489,17 @@ fn build_join_access(
                 _ => false,
             };
             if hashable.is_none() && outer_ok {
-                hashable = Some(ProbeKey { out_pos, outer: outer_expr.clone() });
+                hashable = Some(ProbeKey { out_pos, outer: outer_expr.clone(), weighed: weighed.clone() });
+            }
+            if weighed.is_some() {
+                continue;
             }
             let Some((inner_fid, name)) = based else { continue };
             if let Some(id) = bless(inner_fid, &name) {
                 if index.is_none() {
                     index = Some((id, name));
                 }
-                indexed = Some(ProbeKey { out_pos, outer: outer_expr });
+                indexed = Some(ProbeKey { out_pos, outer: outer_expr, weighed: None });
                 break;
             }
         }
@@ -62423,7 +62549,7 @@ fn index_hash(rows: &[Vec<Value>], keys: &[ProbeKey]) -> Option<IndexHash> {
 /// [index_hash] one row at a time - for a side that streams into a
 /// [crate::extsort::RowStore] rather than a Vec
 struct IndexHashBuilder {
-    fid: Option<usize>,
+    key: Option<ProbeKey>,
     kind: Option<KeyKind>,
     buckets: std::collections::HashMap<JoinKey, Vec<usize>>,
     declined: bool,
@@ -62433,20 +62559,21 @@ impl IndexHashBuilder {
     fn new(keys: &[ProbeKey]) -> IndexHashBuilder {
         // the mirror hashes the SIDE's own rows by row index, so the key
         // is its OUTPUT column - see [ProbeKey]
-        let fid = match keys {
-            [key] => Some(key.out_pos),
+        let key = match keys {
+            [key] => Some(key.clone()),
             _ => None,
         };
-        IndexHashBuilder { declined: fid.is_none(), fid, kind: None, buckets: std::collections::HashMap::new() }
+        IndexHashBuilder { declined: key.is_none(), key, kind: None, buckets: std::collections::HashMap::new() }
     }
     fn add(&mut self, i: usize, r: &[Value]) {
         if self.declined {
             return;
         }
-        let Some(v) = self.fid.and_then(|f| r.get(f)) else {
+        let Some(v) = self.key.as_ref().and_then(|k| k.of_side(r)) else {
             self.declined = true;
             return;
         };
+        let v = &*v;
         match join_key(v) {
             Some((kk, k)) => {
                 match self.kind {
@@ -89247,8 +89374,11 @@ fn resolve_agg_src(
             let e = with_runtime_double_casts(|| resolve_expr_sink(raw, columns, descs, sink))?;
             (agg_expr_src(deliver_in_announced_set(e, descs), descs)?, true)
         }
+        // (MIN and MAX keep a DECODE's value in a slot of its type, blanks
+        // and all: `MAX(DECODE(1, 1, 'a', 'bcd')) || '|'` is `a  |`)
         AggTarget::Expr(raw) => {
             let e = with_runtime_double_casts(|| resolve_expr_sink(raw, columns, descs, sink))?;
+            let e = pad_conditional(e, descs);
             (agg_expr_src(deliver_in_announced_set(e, descs), descs)?, false)
         }
         AggTarget::Pair(y, x) => (
@@ -94718,6 +94848,17 @@ impl OrderKey {
     fn has_expr(&self) -> bool {
         self.expr.is_some()
     }
+    /// The value as a sort's PREFIX carries it: a text of an ICU or a
+    /// national collation as the octets it weighs, a character each -
+    /// weighed here once and not at every comparison ([weighed_prefix]).
+    fn weighed(&self, v: Value) -> Value {
+        match (v, fire_crab_ods::coll::icu_strength_of_ttype(self.coll)) {
+            (Value::Text(t), Some(st)) => {
+                Value::Text(fire_crab_ods::coll::icu_key(&t, st).into_iter().map(char::from).collect())
+            }
+            (v, _) => v,
+        }
+    }
 }
 
 /// Sort rows by keys that may be EXPRESSIONS: every key is evaluated for
@@ -94727,20 +94868,32 @@ impl OrderKey {
 /// expression keys are computed once per row and carried as a PREFIX
 /// (the comparator reads the prefix by position), the row follows.
 fn spill_sorter(keys: &[OrderKey]) -> crate::extsort::ExternalSort<Box<dyn Fn(&[Value], &[Value]) -> std::cmp::Ordering>> {
-    let prefix_keys: Vec<OrderKey> = keys
-        .iter()
-        .enumerate()
-        .map(|(i, k)| OrderKey { field: i, expr: None, desc: k.desc, nulls: k.nulls, coll: k.coll, coll_explicit: k.coll_explicit, own_coll: k.own_coll })
-        .collect();
+    let prefix_keys = weighed_prefix(keys);
     let cmp: Box<dyn Fn(&[Value], &[Value]) -> std::cmp::Ordering> =
         Box::new(move |a: &[Value], b: &[Value]| order_cmp(a, b, &prefix_keys));
     crate::extsort::ExternalSort::new(cmp)
 }
 
+/// The keys of a sort's prefix, whose values [OrderKey::weighed] gives.
+fn weighed_prefix(keys: &[OrderKey]) -> Vec<OrderKey> {
+    keys.iter()
+        .enumerate()
+        .map(|(i, k)| OrderKey {
+            coll: match fire_crab_ods::coll::icu_strength_of_ttype(k.coll) {
+                Some(_) => fire_crab_ods::intl::CS_OCTETS as u16,
+                None => k.coll,
+            },
+            coll_explicit: k.coll_explicit,
+            own_coll: k.own_coll,
+            ..OrderKey::field(i, k.desc, k.nulls)
+        })
+        .collect()
+}
+
 fn decorate_for_sort(keys: &[OrderKey], r: Vec<Value>) -> Result<Vec<Value>, EvalErr> {
     let mut dec = Vec::with_capacity(keys.len() + r.len());
     for key in keys {
-        dec.push(key.value_of(&r)?);
+        dec.push(key.weighed(key.value_of(&r)?));
     }
     dec.extend(r);
     Ok(dec)
@@ -94759,11 +94912,7 @@ fn spill_sorter_rec(
     key_len: Option<usize>,
 ) -> crate::extsort::ExternalSort<Box<dyn Fn(&[Value], &[Value]) -> std::cmp::Ordering>> {
     let nk = keys.len();
-    let prefix_keys: Vec<OrderKey> = keys
-        .iter()
-        .enumerate()
-        .map(|(i, k)| OrderKey { field: i, expr: None, desc: k.desc, nulls: k.nulls, coll: k.coll, coll_explicit: k.coll_explicit, own_coll: k.own_coll })
-        .collect();
+    let prefix_keys = weighed_prefix(keys);
     let items: Vec<RecItem> = items
         .iter()
         .cloned()
@@ -94901,17 +95050,13 @@ fn sort_rows_spilling(rows: Vec<Vec<Value>>, keys: &[OrderKey]) -> Result<Vec<Ve
         return Ok(rows);
     }
     let nk = keys.len();
-    let prefix_keys: Vec<OrderKey> = keys
-        .iter()
-        .enumerate()
-        .map(|(i, k)| OrderKey { field: i, expr: None, desc: k.desc, nulls: k.nulls, coll: k.coll, coll_explicit: k.coll_explicit, own_coll: k.own_coll })
-        .collect();
+    let prefix_keys = weighed_prefix(keys);
     let cmp = move |a: &[Value], b: &[Value]| order_cmp(a, b, &prefix_keys);
     let mut sorter = crate::extsort::ExternalSort::with_budget(cmp, budget);
     for r in rows {
         let mut dec = Vec::with_capacity(nk + r.len());
         for key in keys {
-            dec.push(key.value_of(&r)?);
+            dec.push(key.weighed(key.value_of(&r)?));
         }
         dec.extend(r);
         sorter.put(dec).map_err(|e| { eprintln!("[srv] sort spill: {}", e); EvalErr::Unsupported })?;
@@ -94931,9 +95076,88 @@ fn sort_rows_spilling(rows: Vec<Vec<Value>>, keys: &[OrderKey]) -> Result<Vec<Ve
     Ok(out)
 }
 
+/// What the collated texts of one sort key weigh, each row's
+/// [fire_crab_ods::coll::icu_key] after the other: a text is weighed once
+/// and not at every comparison.
+struct Weights {
+    bytes: Vec<u8>,
+    ends: Vec<usize>,
+}
+
+impl Weights {
+    /// `None` where the key has no such collation, or a value is no text.
+    fn of(rows: &[Vec<Value>], key: &OrderKey) -> Option<Weights> {
+        let strength = fire_crab_ods::coll::icu_strength_of_ttype(key.coll)?;
+        let mut w = Weights { bytes: Vec::new(), ends: Vec::with_capacity(rows.len()) };
+        for r in rows {
+            match r.get(key.field) {
+                Some(Value::Text(t)) => w.bytes.extend(fire_crab_ods::coll::icu_key(t, strength)),
+                Some(Value::Null) | None => {}
+                _ => return None,
+            }
+            w.ends.push(w.bytes.len());
+        }
+        Some(w)
+    }
+
+    /// (empty for a NULL: a text's has its end)
+    fn at(&self, row: usize) -> &[u8] {
+        &self.bytes[if row == 0 { 0 } else { self.ends[row - 1] }..self.ends[row]]
+    }
+}
+
+/// Rows in the order of their keys - columns all - and then of `tie`.
+fn sort_rows_by(rows: &mut [Vec<Value>], keys: &[OrderKey], tie: impl Fn(&[Value], &[Value]) -> std::cmp::Ordering) {
+    let weights: Vec<Option<Weights>> = match rows.len() {
+        0..=8 => Vec::new(),
+        _ => keys.iter().map(|k| Weights::of(rows, k)).collect(),
+    };
+    if weights.iter().all(Option::is_none) {
+        rows.sort_by(|a, b| order_cmp(a, b, keys).then_with(|| tie(a, b)));
+        return;
+    }
+    let order = weighed_order(rows, keys, &weights, |i, j| tie(&rows[i], &rows[j]));
+    take_in_order(rows, &order);
+}
+
+/// The rows in an order, which names each of them once.
+fn take_in_order(rows: &mut [Vec<Value>], order: &[u32]) {
+    let sorted: Vec<Vec<Value>> = order.iter().map(|&i| std::mem::take(&mut rows[i as usize])).collect();
+    for (to, row) in rows.iter_mut().zip(sorted) {
+        *to = row;
+    }
+}
+
+/// Where each place of the sorted rows takes its row from; `tie` is asked of
+/// two rows, by number, whose keys are one.
+fn weighed_order(
+    rows: &[Vec<Value>],
+    keys: &[OrderKey],
+    weights: &[Option<Weights>],
+    tie: impl Fn(usize, usize) -> std::cmp::Ordering,
+) -> Vec<u32> {
+    let mut order: Vec<u32> = (0..rows.len() as u32).collect();
+    order.sort_by(|&i, &j| {
+        let (i, j) = (i as usize, j as usize);
+        for (k, w) in keys.iter().zip(weights) {
+            let o = match w.as_ref().map(|w| (w.at(i), w.at(j))) {
+                Some((a, b)) if !a.is_empty() && !b.is_empty() => {
+                    if k.desc { b.cmp(a) } else { a.cmp(b) }
+                }
+                _ => order_cmp(&rows[i], &rows[j], std::slice::from_ref(k)),
+            };
+            if o.is_ne() {
+                return o;
+            }
+        }
+        tie(i, j)
+    });
+    order
+}
+
 fn sort_rows(rows: &mut [Vec<Value>], keys: &[OrderKey]) -> Result<(), EvalErr> {
     if keys.iter().all(|k| !k.has_expr()) {
-        rows.sort_by(|a, b| order_cmp(a, b, keys));
+        sort_rows_by(rows, keys, |_, _| std::cmp::Ordering::Equal);
         return Ok(());
     }
     let mut decorated: Vec<(Vec<Value>, Vec<Value>)> = Vec::with_capacity(rows.len());
@@ -95331,7 +95555,7 @@ fn plan_win_item(
             if order.is_empty() {
                 return None; // a value function needs the frame order
             }
-            let arg = resolve_expr(arg_raw, &columns, &descs)?;
+            let arg = pad_conditional(resolve_expr(arg_raw, &columns, &descs)?, &descs);
             let mut pc =
                 build_expr_col_from(arg.clone(), &fname, &descs)?;
             pc.name = alias.clone().unwrap_or_else(|| fname.to_string());
@@ -96305,10 +96529,11 @@ const SORT_REC_NULL_SLOT: Descriptor =
 /// values word by word ([group_rows] explains the record; the value arms
 /// below are the measured ones).
 fn group_tie_cmp(a: &[Value], b: &[Value], keys: &[OrderKey], extra: &[usize]) -> std::cmp::Ordering {
-    let c = order_cmp(a, b, keys);
-    if c != std::cmp::Ordering::Equal {
-        return c;
-    }
+    order_cmp(a, b, keys).then_with(|| group_extra_cmp(a, b, extra))
+}
+
+/// [group_tie_cmp] of two rows whose keys are one.
+fn group_extra_cmp(a: &[Value], b: &[Value], extra: &[usize]) -> std::cmp::Ordering {
     for &f in extra {
         let na = matches!(a.get(f), Some(Value::Null) | None);
         let nb = matches!(b.get(f), Some(Value::Null) | None);
@@ -97850,11 +98075,12 @@ fn group_rows(
                 let budget = crate::extsort::budget();
                 let est: usize = rows.iter().map(|r| crate::extsort::row_bytes(r)).sum();
                 if est <= budget {
-                    let mut tagged: Vec<(Vec<u8>, Vec<Value>)> = rows.into_iter().map(|r| (image(&r), r)).collect();
-                    tagged.sort_by(|a, b| {
-                        order_cmp(&a.1, &b.1, &keys).then_with(|| SortRecImage::cmp(&a.0, &b.0))
-                    });
-                    tagged.into_iter().map(|(_, r)| r).collect()
+                    let mut rows = rows;
+                    let images: Vec<Vec<u8>> = rows.iter().map(|r| image(r)).collect();
+                    let weights: Vec<Option<Weights>> = keys.iter().map(|k| Weights::of(&rows, k)).collect();
+                    let order = weighed_order(&rows, &keys, &weights, |i, j| SortRecImage::cmp(&images[i], &images[j]));
+                    take_in_order(&mut rows, &order);
+                    rows
                 } else {
                     let mut sorter = crate::extsort::ExternalSort::with_budget(
                         |a: &[Value], b: &[Value]| {
@@ -97888,7 +98114,7 @@ fn group_rows(
                 let est: usize = rows.iter().map(|r| crate::extsort::row_bytes(r)).sum();
                 if est <= budget {
                     let mut rows = rows;
-                    rows.sort_by(|a, b| group_tie_cmp(a, b, &keys, &extra));
+                    sort_rows_by(&mut rows, &keys, |a, b| group_extra_cmp(a, b, &extra));
                     rows
                 } else {
                     // past the memory budget the same compare spills; a
@@ -98246,6 +98472,43 @@ fn distinct_fold_cmp(a: &Value, b: &Value, tt: u16) -> std::cmp::Ordering {
         (Value::Text(x), Value::Text(y)) => x.as_bytes().cmp(y.as_bytes()),
         _ => std::cmp::Ordering::Equal,
     })
+}
+
+/// How many values `cmp` tells apart among the non-NULL ones, where all are
+/// text or all whole numbers of one scale - kinds `cmp` orders. The same
+/// text again is not compared, and those of a collation are told apart by what
+/// they weigh. `None` for any other mix.
+fn count_distinct_sorted(
+    rows: &[Vec<Value>],
+    value: impl Fn(&[Value]) -> Result<Value, EvalErr>,
+    cmp: impl Fn(&Value, &Value) -> std::cmp::Ordering,
+    weigh: Option<fire_crab_ods::coll::Strength>,
+) -> Result<Option<i64>, EvalErr> {
+    let mut texts: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut ints: Vec<i64> = Vec::new();
+    for r in rows {
+        match value(r)? {
+            Value::Null => {}
+            Value::Text(t) if ints.is_empty() => {
+                texts.insert(t);
+            }
+            Value::Int(n) if texts.is_empty() => ints.push(n),
+            _ => return Ok(None),
+        }
+    }
+    if texts.is_empty() {
+        ints.sort_unstable();
+        ints.dedup();
+        return Ok(Some(ints.len() as i64));
+    }
+    if let Some(st) = weigh {
+        let keys: std::collections::HashSet<Vec<u8>> = texts.iter().map(|t| fire_crab_ods::coll::icu_key(t, st)).collect();
+        return Ok(Some(keys.len() as i64));
+    }
+    let mut texts: Vec<Value> = texts.into_iter().map(Value::Text).collect();
+    texts.sort_unstable_by(&cmp);
+    texts.dedup_by(|a, b| cmp(a, b).is_eq());
+    Ok(Some(texts.len() as i64))
 }
 
 /// The IEEE-754 totalOrder key of a double as an unsigned word: a
@@ -98754,10 +99017,19 @@ fn compute_group(rows: &[Vec<Value>], gitems: &[GItem]) -> Result<Vec<Value>, Ev
                     Value::Int(n)
                 }
                 // COUNT(DISTINCT col): distinct NON-NULL values (probed:
-                // NULL is not a value). Groups are small; a linear
-                // seen-list with the exact comparison keeps numeric
-                // shapes aligned.
+                // NULL is not a value). Values of one kind are sorted and
+                // counted; a mix of them keeps a linear seen-list, whose
+                // exact comparison aligns the numeric shapes.
                 GItem::Agg(AggFn::Count, src, true) => {
+                    if let Some(n) = count_distinct_sorted(rows, |r| src_value(src, r), |a, b| match src {
+                        AggSrc::CollField(_, tt) => distinct_fold_key_cmp(a, b, *tt),
+                        _ => fold_cmp(a, b, src),
+                    }, match src {
+                        AggSrc::CollField(_, tt) => fire_crab_ods::coll::icu_strength_of_ttype(fire_crab_ods::coll::distinct_ttype(*tt)),
+                        _ => None,
+                    })? {
+                        return Ok(Value::Int(n));
+                    }
                     let mut seen: Vec<Value> = Vec::new();
                     for r in rows {
                         let v = src_value(src, r)?;
@@ -113224,6 +113496,19 @@ fn resolve_raw_cond_body(
         RawCond::Like(a, pat, esc, negated) => {
             let e = resolve_expr(a, columns, descs)?;
             let pat = converting_expr_pattern(&e, pat, descs)?;
+            // ...and by the operand's collation, as a WHERE's LIKE is:
+            // `IIF(U COLLATE UNICODE_CI LIKE 'b%', 1, 0)` is 1 over 'B'
+            if let Some((inner, tt, st)) = collate_canon_of(&e, descs) {
+                let (esc, att) = (canon_escape(*esc, st)?, CURRENT_ATT_CS.with(|c| c.get()));
+                let cs = fire_crab_ods::intl::charset_id(tt as i16);
+                let bytes = fire_crab_ods::intl::byte_carrier(att) && !fire_crab_ods::intl::byte_carrier(cs);
+                if bytes && carrier_like_raises(&pat, esc) {
+                    return None;
+                }
+                let pat = if bytes { transcode_text(att, cs, pat.clone()).unwrap_or(pat) } else { pat };
+                let pat = fire_crab_ods::coll::icu_canonical(&pat, st);
+                return Some(Cond2::Like(Box::new(Expr::CollCanon(Box::new(inner), tt, false)), pat, esc, *negated));
+            }
             Cond2::Like(Box::new(e), pat, *esc, *negated)
         }
         // the prefix test, with the operand's own collation deciding it
@@ -113276,10 +113561,10 @@ fn resolve_raw_cond_body(
             if raw_has_param(pat) {
                 return None;
             }
-            if collate_canon_of(&e, descs).is_some() {
-                return None;
-            }
             let p = resolve_expr(pat, columns, descs)?;
+            if let Some((e, p, esc)) = collated_like_pair(&e, &p, *esc, descs)? {
+                return Some(Cond2::LikeExpr(Box::new(e), Box::new(p), esc, *negated));
+            }
             // the carrier/real mix is ANSWERED now, not refused - see
             // [carrier_pattern] for the measured rule
             let p = carrier_pattern(&e, p, descs);
@@ -113706,7 +113991,9 @@ fn resolve_expr_body(
     // the field's set ([deliver_simple_case])
     let e = align_conditional(resolve_expr_inner(raw, columns, descs)?, descs);
     let e = recode_conditional(recode_concat(e, descs), descs);
-    let e = pad_conditional(e, descs);
+    // (a DecodeNode's value is its branch's own, whatever its type says:
+    // `DECODE(1, 1, 'a', 'bcd') || '|'` is `a|`, and LIKE 'a')
+    let e = if matches!(raw, RawExpr::Case(_, _, true)) { e } else { pad_conditional(e, descs) };
     let e = recode_strfn(e, descs);
     // a FLOAT branch beside a DOUBLE one widens to the common DOUBLE
     let e = float_conditional(e, descs);
@@ -138121,10 +138408,15 @@ fn resolve_subqueries(
                     // UNICODE_CI = (SELECT ...)` is the engine's answer to
                     // `S = (SELECT ci ...)`, measured 2 | 3 per row)
                     let inner = corr_text(id, sql, db_opt);
-                    if let Some(FoldColl::Wrap(tt)) = subq_fold_coll(out.last(), inner, outer_cols, outer_descs) {
+                    let fc = subq_fold_coll(out.last(), inner, outer_cols, outer_descs);
+                    if let Some(FoldColl::Wrap(tt) | FoldColl::Blob(tt)) = fc {
                         if let (Some(Tok::Ident(name)), Some(coll)) = (out.last().cloned(), icu_coll_name(tt)) {
                             out.pop();
-                            out.push(Tok::FnExpr(RawExpr::Collate(Box::new(RawExpr::Col(name)), coll.to_string())));
+                            let col = RawExpr::Collate(Box::new(RawExpr::Col(name)), coll.to_string());
+                            out.push(Tok::FnExpr(match fc {
+                                Some(FoldColl::Blob(_)) => RawExpr::Collate(Box::new(col), coll.to_string()),
+                                _ => col,
+                            }));
                         }
                     }
                     out.push(Tok::Cmp(*op));
@@ -138142,7 +138434,7 @@ fn resolve_subqueries(
                 // value through `A IN (SELECT T FROM J2)` raises (probed)
                 // an answer carrying the inner column's ICU collation is
                 // spelled typed in its own set already ([fold_value_tok])
-                let wrapped = matches!(fc, FoldColl::Wrap(_));
+                let wrapped = matches!(fc, FoldColl::Wrap(_) | FoldColl::Blob(_));
                 let lit = fold_value_tok(&rows.values[0], false, &fc)?;
                 // A NON-ASCII TEXT answer folds as its column's bytes AND
                 // set ([subq_text_literal]), as the select-list fold does:
@@ -138210,6 +138502,10 @@ enum FoldColl {
     Plain,
     /// the literal carries the inner value's ICU collation (this ttype)
     Wrap(u16),
+    /// the same of a BLOB, whose collation decides alone, whatever the
+    /// outer operand's ([blob_decides]): written twice, which the
+    /// comparison reads so
+    Blob(u16),
     /// one of the two is OCTETS: the comparison is of BYTES, padded with
     /// zeros, so the value is spelled as the bytes it has in its own set
     /// (this one). As a character literal it was read in the attachment's:
@@ -138298,7 +138594,7 @@ fn subq_fold_coll(
         }
         if let (Some((it, true)), Some(ot)) = (inner, desc_text_ttype(&d).filter(|&t| icu(t))) {
             let same_set = fire_crab_ods::intl::charset_id(ot as i16) == fire_crab_ods::intl::charset_id(it as i16);
-            return same_set.then_some(if ot == it { FoldColl::Plain } else { FoldColl::Wrap(it) });
+            return same_set.then_some(if ot == it { FoldColl::Plain } else { FoldColl::Blob(it) });
         }
     }
     let Some(it) = inner.map(|(t, _)| t).filter(|&t| icu(t)) else { return Some(FoldColl::Plain) };
@@ -138440,6 +138736,10 @@ fn icu_coll_name(tt: u16) -> Option<String> {
 /// default NONE attachment).
 fn fold_value_tok(v: &Value, key: bool, fc: &FoldColl) -> Option<Tok> {
     match (v, fc) {
+        (Value::Text(_), FoldColl::Blob(tt)) => match fold_value_tok(v, key, &FoldColl::Wrap(*tt))? {
+            Tok::FnExpr(e) => Some(Tok::FnExpr(RawExpr::Collate(Box::new(e), icu_coll_name(*tt)?.to_string()))),
+            t => Some(t),
+        },
         (Value::Text(t), FoldColl::Wrap(tt)) => {
             let cs = fire_crab_ods::intl::charset_id(*tt as i16);
             let name = icu_coll_name(*tt)?;
@@ -161000,6 +161300,27 @@ fn icu_canon_strength(d: &Descriptor) -> Option<(u16, fire_crab_ods::coll::Stren
     fire_crab_ods::coll::icu_strength_of_ttype(tt).map(|st| (tt, st))
 }
 
+/// A LIKE whose pattern each row gives, under the collation of its left
+/// side: both in the collation's canonical form. `None` inside when there is
+/// none; `None` outside when one side's text is of no set of its own beside
+/// the other's.
+#[allow(clippy::type_complexity)]
+fn collated_like_pair(
+    e: &Expr,
+    pat: &Expr,
+    esc: Option<char>,
+    descs: &[Descriptor],
+) -> Option<Option<(Expr, Expr, Option<char>)>> {
+    let Some((inner, tt, st)) = collate_canon_of(e, descs) else { return Some(None) };
+    let cs = fire_crab_ods::intl::charset_id(tt as i16);
+    let own = cmp_text_charset(pat, descs)?;
+    if fire_crab_ods::intl::byte_carrier(cs) && !fire_crab_ods::intl::byte_carrier(own) {
+        return None;
+    }
+    let canon = |x: Expr| Expr::CollCanon(Box::new(x), tt, false);
+    Some(Some((canon(inner), canon(carrier_pattern(e, pat.clone(), descs)), canon_escape(esc, st)?)))
+}
+
 /// An explicit `COLLATE` wrap whose collation CANONICALISES: the
 /// operand under it, its ttype and its strength. `None` for anything
 /// else, including a byte-ordering collation (whose canonical form is
@@ -162009,6 +162330,10 @@ fn resolve_expr_term_body(
             | RawKind::Starting(Rhs::Str(_), _)
             | RawKind::Containing(Rhs::Str(_), _)
             | RawKind::Similar(Rhs::Str(_), ..)
+            // (and one each row gives, in its canonical form there)
+            | RawKind::LikeExpr(..)
+            | RawKind::StartingExpr(..)
+            | RawKind::ContainingExpr(..)
     ) && matches!(value_icu_coll(&lhs, descs), Ok(Some(_)));
     if !explicit_ok
         && !literal_pattern
@@ -162074,10 +162399,10 @@ fn resolve_expr_term_body(
             if raw_has_param(pat) {
                 return None;
             }
-            if collate_canon_of(&lhs, descs).is_some() {
-                return None;
-            }
             let pat = resolve_expr(pat, columns, descs)?;
+            if let Some((l, p, esc)) = collated_like_pair(&lhs, &pat, *escape, descs)? {
+                Term::ExprLikeExpr(Box::new(l), Box::new(p), esc, *negated)
+            } else {
             // A CARRIER/REAL MIX BETWEEN THE TWO SIDES REFUSES - it is the
             // slice [carrier_fn_operands] already defers in its own doc:
             // "where the CARRIER side is a COLUMN there is nothing to
@@ -162100,6 +162425,7 @@ fn resolve_expr_term_body(
             // ordinary text law this path already handles.
             let pat = carrier_pattern(&lhs, pat, descs);
             Term::ExprLikeExpr(Box::new(lhs), Box::new(pat), *escape, *negated)
+            }
         }
         // a `?` against the expression side: synthesize the bind
         // target from the expression's type and defer to bind()
@@ -163774,13 +164100,37 @@ fn cmp_sides(lhs: Expr, rhs: Expr, descs: &[Descriptor]) -> Option<(Expr, Expr)>
             // U` counts the 'é' row, as the engine does.
             let explicit = |e: &Expr| explicit_collate_of(e, descs);
             let unwrap = |e: Expr| match e {
-                Expr::Collate(inner, _) => *inner,
+                Expr::Collate(inner, _) => match *inner {
+                    Expr::Collate(inner, _) => *inner,
+                    inner => inner,
+                },
                 other => other,
             };
-            match (explicit(&lhs), explicit(&rhs)) {
-                // two explicit collations that disagree: the engine
-                // picks one by a precedence this server has not
-                // measured - refuse rather than guess
+            // TWO COLLATIONS OF ONE SET, whichever is written and whichever
+            // a column's own: the greater ttype decides (INTL_compare) -
+            // `X.CI COLLATE UNICODE = Y.CI` is UNICODE_CI's 'a' = 'A'
+            // (measured)
+            let own = |e: &Expr| match e {
+                Expr::Collate(..) => None,
+                Expr::Col(f) => descs.get(*f).and_then(coll_key_ttype),
+                e => value_icu_coll(e, descs).ok().flatten(),
+            };
+            let (le, re) = (explicit(&lhs), explicit(&rhs));
+            // (beside a BLOB its own text type decides alone: measured)
+            let of_blob = |e: &Expr| match e {
+                // (one folded out of a subquery is written twice)
+                Expr::Collate(t, _) => matches!(**t, Expr::BlobText(..) | Expr::Collate(..)) || blob_result(t, descs).is_some(),
+                e => matches!(e, Expr::BlobText(..)) || blob_result(e, descs).is_some(),
+            };
+            let (le, re) = match (le, re) {
+                sides if of_blob(&lhs) || of_blob(&rhs) => sides,
+                (Some(a), b) if b.or_else(|| own(&rhs)).is_some_and(|b| b & 0xFF == a & 0xFF && b > a) => (b.or_else(|| own(&rhs)), None),
+                (a, Some(b)) if a.or_else(|| own(&lhs)).is_some_and(|a| a & 0xFF == b & 0xFF && a > b) => (a.or_else(|| own(&lhs)), None),
+                (Some(a), Some(b)) if a & 0xFF == b & 0xFF => (Some(a.max(b)), None),
+                sides => sides,
+            };
+            match (le, re) {
+                // two explicit collations of two sets: refuse
                 (Some(a), Some(b)) if a != b => return None,
                 (Some(tt), _) | (_, Some(tt)) => {
                     // a BYTE-ORDERING collation - a charset's own, or
@@ -167818,6 +168168,8 @@ fn after_auth(
                     // database's default set ([DDL_DB_CS])
                     DDL_DB_CS.with(|c| c.set(database.as_ref().map(db_default_cs)));
                     arm_collations(database.as_ref());
+                    // (a domain's set, for the COLLATE of a column of it)
+                    PLAN_IMAGE.with(|c| *c.borrow_mut() = database.as_ref().map(|d| (d.bytes(), d.page_size)));
                     let planned = planned
                         .or_else(|| plan_comment(&stmt_sql))
                         .or_else(|| plan_sql_security(&stmt_sql, &database))
@@ -178606,6 +178958,7 @@ mod tests {
         use fire_crab_ods::ddl::ColumnDef;
         let col = |name: &str, dt: u8, len: u16, chars: Option<u16>, cs: Option<u8>, sub: i16| ColumnDef {
             blob_coll: 0,
+            own_coll: None,
             name: name.into(),
             field_type: 0,
             dtype: dt,
@@ -181220,7 +181573,7 @@ mod tests {
         // BASE field 0 - the two numbers differ, and the hash must use the
         // OUTPUT one, because it indexes the side's own rows.
         let rows = side_rows();
-        let keys = vec![ProbeKey { out_pos: 1, outer: Expr::Col(0) }];
+        let keys = vec![ProbeKey { out_pos: 1, outer: Expr::Col(0), weighed: None }];
         let h = build_join_key_hash_from_rows(&rows, &keys).expect("hashes by the output column");
         assert!(matches!(h.kind, KeyKind::Int));
         // three DISTINCT integer keys - keying by base field 0 would have
@@ -181245,7 +181598,7 @@ mod tests {
         // unflattenable side an O(N + M) hash instead of the O(N x M)
         // per-driver scan it fell to when the two decisions were one.
         let rows = side_rows();
-        let keys = vec![ProbeKey { out_pos: 1, outer: Expr::Col(0) }];
+        let keys = vec![ProbeKey { out_pos: 1, outer: Expr::Col(0), weighed: None }];
         let part = JoinPart {
             pad: Vec::new(),
             pad_left: Vec::new(),

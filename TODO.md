@@ -442,9 +442,14 @@ qa/upstream-refusals.py DIR` lists each test's first refusal by its shape.
       ''), 0 FROM (SELECT S FROM U)`: a bare 42000 here (2026-12-27).
 - [ ] SPEED: a comparison over an ICU collation builds a key per row (1.7x the engine, 2026-12-27): compare
       without one.
-- [ ] Collations, refused: a domain column with its own COLLATE (`F DM DEFAULT 'w' COLLATE PXW_HUN`), a computed
-      column of `F COLLATE X`, `_ISO8859_1 'a' COLLATE X LIKE ..` in a view; and as the first base over
-      another set's `<CS>_UNICODE` by `FROM SYSTEM.<name>` the engine's -204 is a plain refusal here.
+- [ ] Collations, refused: `_ISO8859_1 'a' COLLATE X LIKE ..` in a view; a UNION in a view with a collated column
+      beside a literal or an expression (`unify_union` in `dsql`); `X COLLATE C IN (SELECT <collated column> ..)`; a variable of a collated column's type in EXECUTE BLOCK;
+      as the first base over another set's `<CS>_UNICODE` by `FROM SYSTEM.<name>` the engine's -204 is a plain
+      refusal here. A domain column with its own COLLATE reads as its domain's in every query (the engine's way); a
+      COALESCE over one is typed by the domain too, where the engine casts to the column's.
+- [ ] `ALTER COLUMN .. TYPE <domain>` of a domain that is NOT NULL or has a CHECK refuses (the rows are to be checked).
+- [ ] `MERGE` / `UPDATE OR INSERT .. VALUES (DECODE(..)) .. RETURNING V || '|'`: the engine returns the value in the width of
+      the DECODE's type, this server as it is stored.
 - [ ] Left by the national collations (v0.5.101): MULTI-LEVEL=1 with CASE INSENSITIVE (stored, a column of it
       refuses: its sort key says more than its equality); SIMILAR TO under one that folds; a DISTINCT whose
       WHERE reads another column (which spelling survives); CONTAINING over a NEXT or DOS437 column of letters

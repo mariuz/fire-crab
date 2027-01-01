@@ -1,0 +1,11 @@
+create table s (u varchar(12) character set utf8 collate unicode_ci); commit;
+insert into s values ('a'); insert into s values ('A'); insert into s values ('á');insert into s values ('Á'); insert into s values ('a'); commit;
+select x.u, y.u from s x join s y on x.u collate unicode = y.u;
+select x.u, y.u from s x, s y where x.u collate unicode = y.u;
+select count(*) from s where u collate unicode = 'a'; select count(*) from s where u = 'a' collate unicode; select count(*) from s where u = cast('a' as varchar(3)) collate unicode;
+select count(*) from s x join s y on x.u collate unicode = y.u collate unicode; select count(*) from s x join s y on x.u = y.u collate unicode;
+select count(*) from s x join s y on x.u collate unicode_ci_ai = y.u; select count(*) from s x join s y on x.u = y.u collate unicode_ci_ai;
+select count(*) from s x join s y on x.u collate ucs_basic = y.u; select count(*) from s x join s y on x.u collate unicode = y.u collate unicode_ci_ai; select count(*) from s x join s y on x.u collate unicode_ci = y.u collate unicode;
+select count(*) from s x join s y on x.u collate unicode < y.u;  select count(*) from s x where exists (select 1 from s y where x.u collate unicode = y.u); select count(*) from s x where x.u collate unicode = x.u||'';
+select count(*) from s x join s y on x.u collate ucs_basic = y.u collate ucs_basic; select count(*) from s x join s y on x.u between y.u collate unicode and y.u; select count(*) from s x join s y on upper(x.u) collate unicode = y.u;
+select count(*) from s x join s y on x.u collate unicode like y.u; select count(*) from s x join s y on x.u like y.u collate unicode;

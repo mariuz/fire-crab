@@ -377,10 +377,10 @@ pinv "N = CAST('É' AS VARCHAR(5) CHARACTER SET UTF8) COLLATE UNICODE_CI: the NO
 pinv "...and the E9 row raises on the way in" "SELECT COUNT(*) AS R FROM TN WHERE N = CAST('É' AS VARCHAR(5) CHARACTER SET UTF8) COLLATE UNICODE_CI" "-ch UTF8" "$MAL"
 pinv "CAST(N AS VARCHAR(5)) = 'É' COLLATE UNICODE_CI" "SELECT COUNT(*) AS R FROM TN WHERE ID < 4 AND CAST(N AS VARCHAR(5)) = 'É' COLLATE UNICODE_CI" "-ch UTF8" "R 1"
 pinv "O = CAST('É' AS VARCHAR(5) CHARACTER SET UTF8) COLLATE UNICODE_CI: OCTETS stays binary" "SELECT COUNT(*) AS R FROM TN WHERE O = CAST('É' AS VARCHAR(5) CHARACTER SET UTF8) COLLATE UNICODE_CI" "-ch UTF8" "R 0"
-known_diff "two explicit collations that disagree: UPPER('é' COLLATE UNICODE_CI) = U COLLATE UNICODE (engine 1, refused here)" \
-    "SELECT COUNT(*) AS R FROM TN WHERE UPPER('é' COLLATE UNICODE_CI) = U COLLATE UNICODE" "-ch UTF8"
-known_diff "a collated value LIKE a column: UPPER('é' COLLATE UNICODE_CI) LIKE U (engine 1, refused here)" \
-    "SELECT COUNT(*) AS R FROM TN WHERE UPPER('é' COLLATE UNICODE_CI) LIKE U" "-ch UTF8"
+pinv "two explicit collations that disagree: UPPER('é' COLLATE UNICODE_CI) = U COLLATE UNICODE (the greater decides)" \
+    "SELECT COUNT(*) AS R FROM TN WHERE UPPER('é' COLLATE UNICODE_CI) = U COLLATE UNICODE" "-ch UTF8" "R 1"
+pinv "a collated value LIKE a column: UPPER('é' COLLATE UNICODE_CI) LIKE U" \
+    "SELECT COUNT(*) AS R FROM TN WHERE UPPER('é' COLLATE UNICODE_CI) LIKE U" "-ch UTF8" "R 1"
 pinv "COALESCE(N, 'q') || 'x' under UTF8: the NONE octets C3 A9 read as UTF8 (it was 'Ã©x')" "SELECT COALESCE(N, 'q') || 'x' AS R FROM TN WHERE ID = 1" "-ch UTF8" "R éx"
 pinv "COALESCE(N, 'q') alone" "SELECT COALESCE(N, 'q') AS R FROM TN WHERE ID = 1" "-ch UTF8" "R é"
 pinv "...its octets" "SELECT CAST(COALESCE(N, 'q') || 'x' AS VARCHAR(20) CHARACTER SET OCTETS) AS R FROM TN WHERE ID = 1" "-ch UTF8" "R C3A978"

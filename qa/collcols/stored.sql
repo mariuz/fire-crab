@@ -1,0 +1,14 @@
+create domain dm varchar(5) character set iso8859_1 collate de_de;
+create table a (i integer, k dm collate pt_br, x dm);
+commit; 
+insert into a(i,k,x) values (1,'B','B'); insert into a(i,k,x) values (2,'b','b');insert into a(i,k,x) values (3,_iso8859_1 x'e9','c'); insert into a(i,k,x) values (4,'E','d');insert into a(i,k,x) values (5,'e','d');
+commit;
+select i from a where k='b' order by i; select i from a where k=_iso8859_1 'b' order by i; select i from a order by k, i; select count(*) from a group by k; select distinct k from a; select i from a where k like 'b%';
+select i from a where k > 'd' order by i; select i from a where k in ('e','x') order by i; select i from a where k containing 'E' order by i; select i from a where k starting 'B' order by i;
+select a.i, b.i from a join a b on a.k=b.k order by 1,2;
+select a.i, b.i from a join a b on a.k=b.x order by 1,2;
+select max(k), min(k) from a; select i, row_number() over (partition by k order by i) from a order by i;
+create index ik on a(k); commit;
+select i from a where k='b' order by i; select i from a order by k, i; select i from a where k > 'd' order by i;select i from a where k starting 'B' order by i;
+create view v as select k from a; commit; select count(*) from v where k='b';
+select rf.rdb$field_name, rf.rdb$collation_id, f.rdb$collation_id from rdb$relation_fields rf join rdb$fields f on f.rdb$field_name=rf.rdb$field_source where rf.rdb$relation_name='V' order by 1;

@@ -111,7 +111,8 @@ v0.5.97 (2026-12-31) functions that read tables called from any statement, SELEC
 v0.5.98 (2026-12-31) selectable procedures as tables, views over them, IN and BETWEEN of variables by index,
 v0.5.99 (2027-01-01) parameters and variables of domains compiled and checked, private members of packages, nested procedures read as rows, events and context of DDL triggers, totals of expressions read a row at a time,
 v0.5.100 (2027-01-01) arguments by name, selects and computed columns of any shape, faster DDL,
-v0.5.101 (2027-01-01) the national collations. The full per-increment record is the git
+v0.5.101 (2027-01-01) the national collations,
+v0.5.102 (2027-01-01) collations of domains, computed columns and views, collated sorts and joins by weights. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -219,6 +220,23 @@ The upstream suite: 1271 of 2893.
 - Over the 300 generated FULL joins, 186 explained trees are the engine's
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
+
+## 2027-01-01 — collations of domains, computed columns and views (`ods`, `dsql`, `exe`, `wire`)
+
+- **Fixed, serious**: `ALTER TABLE T ALTER C TYPE ..` of a column of a domain changed the DOMAIN, and with it every
+  table that uses it. The column now leaves its domain, which stays as it was; `TYPE <domain>` works too.
+- **Fixed**: LIKE under a written COLLATE inside IIF and CASE ignored the collation.
+- **Fixed**: a derived table of constants over a GROUP BY (`SELECT X FROM (SELECT 1 + 1 X FROM T GROUP BY 1)`) answered
+  0 or NULL.
+- **Fixed**: DECODE and a simple CASE keep the length of the branch they take (`DECODE(1, 1, 'a', 'bcd') || '|'` is `a|`),
+  where IIF, a searched CASE and COALESCE pad; MIN, MAX, a window and a computed column over one pad as well.
+- **Fixed**: two collations of one character set in a comparison: the greater of the two decides, a written one or not.
+- **Fixed**: a view's expression column is stored with the collation its value has (it was stored with none).
+- **Converted**: COLLATE after a domain in a column's definition; computed columns with the collation of their expression;
+  LIKE and STARTING WITH under any collation in plans and in stored code.
+- **Faster**: a collated text is weighed once for a sort, a group or a join. Over 200,000 rows, `COUNT(DISTINCT)` of a
+  collated column takes 0.25 s and a join on one 1.9 s (both took minutes), GROUP BY 0.65 s (1.2), ORDER BY 0.8 s (1.2).
+- Gate: `collcols`.
 
 ## v0.5.101 — 2027-01-01
 

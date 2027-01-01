@@ -7173,7 +7173,10 @@ fn as_the_field(file: &fire_crab_ods::Image, page_size: usize, relation: &str, n
     let Some(field) = desc(&Expr::Field(0, name.to_string())) else { return e };
     let same = desc(&e).is_some_and(|d| {
         let text = matches!(d.dtype, fire_crab_ods::format::dtype::TEXT | fire_crab_ods::format::dtype::VARYING);
+        // (a CHAR's value may be shorter than its type: a DECODE's is)
+        let fills = d.dtype != fire_crab_ods::format::dtype::TEXT || matches!(e, Expr::Field(..) | Expr::Cast(..));
         d.dtype == field.dtype
+            && fills
             && d.len == field.len
             && if text { d.charset == field.charset } else { d.scale == NO_SCALE || field.scale == NO_SCALE || d.scale == field.scale }
     });
@@ -18152,7 +18155,10 @@ impl<'a> Exec<'a> {
             }
             std::cmp::Ordering::Equal
         });
-        let width = agg.map.iter().map(|(s, _)| *s as usize + 1).max().unwrap_or(0);
+        // (one slot at least: a row of none is the one a join left without a
+        // record, and `SELECT X FROM (SELECT 1 + 1 X FROM T GROUP BY 1)` maps
+        // none - its constants stand above the aggregate)
+        let width = agg.map.iter().map(|(s, _)| *s as usize + 1).max().unwrap_or(0).max(1);
         let mut out = Vec::with_capacity(groups.len());
         for g in groups {
             let mut row = vec![Value::Null; width];
@@ -18210,7 +18216,14 @@ impl<'a> Exec<'a> {
                             }
                         }
                     },
-                    Fold::Min(v) | Fold::Max(v) => v.unwrap_or(Value::Null),
+                    // (kept in a slot of its type: a DECODE's value may be shorter)
+                    Fold::Min(v) | Fold::Max(v) => match (v, agg_descs.as_ref().and_then(|d| d.get(slot as usize))) {
+                        (Some(Value::Text(t)), Some(d)) if d.dtype == fire_crab_ods::format::dtype::TEXT && d.charset != 1 => {
+                            let chars = d.len / fire_crab_ods::intl::bytes_per_char(d.charset).max(1) as usize;
+                            Value::Text(format!("{t:chars$}"))
+                        }
+                        (v, _) => v.unwrap_or(Value::Null),
+                    },
                     Fold::Pass(v) => v,
                     Fold::Stat { name, n, sx, sxx, sy, syy, sxy, exact } => {
                         // UNDER A GROUP BY the engine folds each group in its
@@ -19159,6 +19172,17 @@ impl<'a> Exec<'a> {
         blanks
     }
 
+    /// A value and its pattern in the canonical form of the collation the
+    /// value's slot declares, and as they are where it declares none.
+    fn canonical_pair(&mut self, e: &Expr, value: String, pattern: String) -> (String, String) {
+        use fire_crab_ods::coll;
+        let ttype = self.slot_ttype(e);
+        match (ttype >> 8 != 0).then(|| coll::icu_strength_of_ttype(ttype)).flatten() {
+            Some(st) => (coll::icu_canonical(&value, st), coll::icu_canonical(&pattern, st)),
+            None => (value, pattern),
+        }
+    }
+
     fn bool_eval(&mut self, b: &Bool) -> Result<Option<bool>, String> {
         // (every row a retrieval filters or a join pairs comes by here)
         if timed_out() {
@@ -19255,6 +19279,7 @@ impl<'a> Exec<'a> {
                 match (vv, pv) {
                     (Value::Null, _) | (_, Value::Null) => None,
                     (Value::Text(t), Value::Text(pat)) => {
+                        let (t, pat) = self.canonical_pair(v, t, pat);
                         Some(like_match(&t.chars().collect::<Vec<_>>(),
                                         &pat.chars().collect::<Vec<_>>()))
                     }
@@ -19265,7 +19290,10 @@ impl<'a> Exec<'a> {
                 let (vv, pv) = (self.eval(v)?, self.eval(p)?);
                 match (vv, pv) {
                     (Value::Null, _) | (_, Value::Null) => None,
-                    (Value::Text(t), Value::Text(pre)) => Some(t.starts_with(&pre)),
+                    (Value::Text(t), Value::Text(pre)) => {
+                        let (t, pre) = self.canonical_pair(v, t, pre);
+                        Some(t.starts_with(&pre))
+                    }
                     _ => return Err("STARTING over non-text values".into()),
                 }
             }
@@ -20275,7 +20303,6 @@ pub fn shape(req: &Request) -> Shape {
         fn boolean(&mut self, b: &Bool) {
             match b {
                 Bool::Like(x, y) | Bool::Starting(x, y) => {
-                    self.unslotted = true;
                     // (a bound `?` is the attachment's text, as a literal is)
                     if !matches!(y, Expr::Literal(_) | Expr::Parameter(..)) {
                         self.pattern = true;
