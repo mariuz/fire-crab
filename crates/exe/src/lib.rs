@@ -17676,6 +17676,9 @@ impl<'a> Exec<'a> {
         struct Acc {
             keys: Vec<Value>,
             slots: Vec<(u16, Fold)>,
+            /// the INT128 operands added so far, their signs left out: a
+            /// slot and its total
+            wide: Vec<(usize, u128)>,
         }
         enum Fold {
             Count(i64),
@@ -17721,6 +17724,7 @@ impl<'a> Exec<'a> {
         }
         let new_acc = |keys: Vec<Value>, map: &[(u16, MapItem)]| Acc {
             keys,
+            wide: Vec::new(),
             slots: map
                 .iter()
                 .map(|(slot, item)| {
@@ -18050,6 +18054,23 @@ impl<'a> Exec<'a> {
                         unreachable!("folded above")
                     }
                 };
+                // AN INT128 SUM can pass the INT128 range, and WHERE it raises
+                // depends on the order the engine adds in (aggfold: -max,
+                // max, .. raises there, folds to 0 here). Summed here where
+                // no order can: the operands without their signs stay under
+                // half the range (the other half is more than INT64 operands
+                // can fill)
+                if let (Some(Value::Int128(raw, _)), MapItem::Agg(blr::AGG_TOTAL | blr::AGG_AVERAGE, _)) = (&operand, item) {
+                    let wide = &mut groups[gi].wide;
+                    let at = wide.iter().position(|w| w.0 == slot_i).unwrap_or_else(|| {
+                        wide.push((slot_i, 0));
+                        wide.len() - 1
+                    });
+                    wide[at].1 = wide[at].1.saturating_add(raw.unsigned_abs());
+                    if wide[at].1 > i128::MAX as u128 / 2 {
+                        return Err("SUM / AVG of INT128 operands this large unconverted".into());
+                    }
+                }
                 let fold = &mut groups[gi].slots[slot_i].1;
                 match (fold, item, operand) {
                     (Fold::Count(n), MapItem::Agg(v, _), op) => {
@@ -18127,15 +18148,6 @@ impl<'a> Exec<'a> {
                     // an approximate operand fails the run
                     (Fold::Sum(None) | Fold::Avg(None), _, Some(Value::Double(_) | Value::Float(_))) => {
                         return Err("SUM / AVG over an approximate operand unconverted".into());
-                    }
-                    // ...nor an INT128 one: its sum can pass the INT128 range,
-                    // and WHERE it raises depends on the engine's summation
-                    // order over the sorted input (aggfold: -max, max, ..
-                    // raises on the engine, folds to 0 here)
-                    // (the one group of a request without GROUP BY is summed
-                    // as it is read)
-                    (Fold::Sum(_) | Fold::Avg(_), _, Some(Value::Int128(..))) if !agg.group_by.is_empty() => {
-                        return Err("SUM / AVG over an INT128 operand unconverted".into());
                     }
                     // a DECFLOAT operand switches an exact SUM / AVG fold
                     // to the decimal one (the engine promotes the whole

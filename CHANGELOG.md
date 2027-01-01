@@ -231,7 +231,7 @@ The upstream suite: 1271 of 2893.
   of the routine around them, an error takes back what its block did. Errors, places and dependencies are the engine's.
 - **Converted**: database triggers whose bodies declare routines or tables run through the compiler.
 - **Converted**: in bodies only the executor runs, `RDB$GET_CONTEXT` and `RDB$SET_CONTEXT`; `SUM` and `AVG` of INT128
-  without GROUP BY; texts assigned to FLOAT and DOUBLE; `RETURNING` of a condition (`RETURNING NOT B INTO C`).
+  far from its range; texts assigned to FLOAT and DOUBLE; `RETURNING` of a condition (`RETURNING NOT B INTO C`).
 - **Fixed**: `CRYPT_HASH(X)` without its USING is the engine's Token unknown, at its place.
 - **Faster**: a row of a declared table is found by an index on an integer column: 5,000 such reads of 5,000 rows take
   0.03 s, as in the engine, where reading the table for each took 12.6.
