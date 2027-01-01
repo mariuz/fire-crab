@@ -10456,7 +10456,18 @@ impl<'a> Exec<'a> {
                 }
             }
             Stmt::Send(msg, filler) => {
-                self.stmt(filler)?;
+                // (the end of a procedure read by SELECT, or of a block,
+                // gives no row: an output held to a rule is not looked at, so
+                // one never given a value is no error - CORE-2204. The engine
+                // skips the others too, which only a bare request would show)
+                match &**filler {
+                    Stmt::Begin(list) if !self.halt_at_stall && list.len() > 1 && list.last().is_some_and(ends_rows) => {
+                        for s in list.iter().filter(|s| !matches!(s, Stmt::Assign(_, Target::Held(..)))) {
+                            self.stmt(s)?;
+                        }
+                    }
+                    _ => self.stmt(filler)?,
+                }
                 let buf = self
                     .msg_bufs
                     .get(*msg as usize)
@@ -21306,6 +21317,12 @@ fn called_routine(file: &fire_crab_ods::Image, page_size: usize, procedure: bool
         }),
         false => fire_crab_ods::memo::memo(file, "exe::called", name, || called_function(file, page_size, name)),
     }
+}
+
+/// The assignment that tells the end of a procedure's rows (a row's own
+/// gives 1).
+fn ends_rows(s: &Stmt) -> bool {
+    matches!(s, Stmt::Assign(Expr::Literal(Value::Int(0)), Target::Parameter(1, _)))
 }
 
 /// The rows among what a procedure sent: the last send is their end.
