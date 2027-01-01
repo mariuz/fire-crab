@@ -335,7 +335,7 @@ pin  "2 W1 the order, by LIST" "SELECT S, LIST(S) FROM W1 GROUP BY S;" "S LIST|a
 pin  "2 W2" "SELECT S, LIST(S) FROM W2 GROUP BY S;" "S LIST|aBc 0:B|AbC,abC,ABc,aBc"
 pin  "2 W3 byte LENGTH leads" "SELECT '[' || S || ']', LIST('[' || S || ']') FROM W3 GROUP BY S;" "CONCATENATION LIST|[Abc ] 0:B|[ABC],[abc ],[Abc ]"
 pin  "2 W4" "SELECT '[' || S || ']', LIST('[' || S || ']') FROM W4 GROUP BY S;" "CONCATENATION LIST|[A ] 0:B|[A],[a],[a ],[A ]"
-refused "2 W5 WIN_PTBR (PXW) - a narrow charset's collation has no key here (pre-existing)" "SELECT S, LIST(S) FROM W5 GROUP BY S;"
+pin  "2 W5 WIN_PTBR" "SELECT S, LIST(S) FROM W5 GROUP BY S;" "S LIST|abc 0:B|ABC,Abc,abc"
 pin  "2 W6 UNICODE, trailing blanks" "SELECT '[' || S || ']', LIST('[' || S || ']') FROM W6 GROUP BY S;" "CONCATENATION LIST|[abc ] 0:B|[abc],[abc ],[abc ]"
 pin  "2 Q1 (s, id)" "SELECT S, LIST(ID) FROM Q1 GROUP BY S;" "S LIST|Ab 0:B|2,1"
 pin  "2 Q7 eight spellings" "SELECT S, LIST(ID) FROM Q7 GROUP BY S;" "S LIST|abc 0:B|1,4,5,6,7,8,2,3"

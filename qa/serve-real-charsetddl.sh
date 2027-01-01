@@ -82,12 +82,11 @@ eng_q="SET LIST ON; SELECT ID, CHAR_LENGTH(S) AS CL, OCTET_LENGTH(S) AS OL, S FR
 e=$(printf '%s\n' "$eng_q" | "$ISQL" -q -ch UTF8 -user "$U" -pas "$P" "$B" 2>&1 | norm)
 c=$(printf '%s\n' "$eng_q" | "$ISQL" -q -ch UTF8 -user "$U" -pas "$P" "$A" 2>&1 | norm)
 check "the ENGINE reads fc's UTF8 table (multibyte content in fc's own layout)" "$c" "$e"
-# Boundary: a collation this server does not carry (a language collation)
-# refuses; the built-in UTF8 family (tested above) is supported.
-cb=$("$D/sqlerr-$(basename "$0" .sh)" "127.0.0.1/$PORT:$A" "CREATE TABLE C2 (X VARCHAR(5) CHARACTER SET ISO8859_1 COLLATE DE_DE)" 2>&1 | norm)
-ran=$((ran + 1))
-if [ "${cb#*gds}" != "$cb" ]; then echo "OK   boundary: a language collation (DE_DE) refuses; the UTF8 family is in"
-else echo "DIFF boundary MOVED: unknown COLLATE"; echo "     fc: $cb"; fail=1; fi
+# a language collation
+q="CREATE TABLE C2 (X VARCHAR(5) CHARACTER SET ISO8859_1 COLLATE DE_DE)"
+e=$("$D/sqlerr-$(basename "$0" .sh)" "127.0.0.1/$REAL:$B" "$q" 2>&1 | norm)
+c=$("$D/sqlerr-$(basename "$0" .sh)" "127.0.0.1/$PORT:$A" "$q" 2>&1 | norm)
+check "$q" "$c" "$e"
 gf=$("$GFIX" -v -full -user "$U" -pas "$P" "$A" 2>&1)
 ran=$((ran + 1))
 if [ -z "$gf" ]; then echo "OK   gfix -v -full clean on fc's file"; else echo "DIFF gfix: $gf"; fail=1; fi

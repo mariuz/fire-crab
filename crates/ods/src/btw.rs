@@ -69,7 +69,8 @@ pub fn intl_binary_charset(itype: u16) -> Option<u8> {
     }
     let ttype = itype - IDX_OFFSET_INTL;
     let (charset, collation) = ((ttype & 0xFF) as u8, ttype >> 8);
-    if collation == 0 && crate::intl::tabled(charset) {
+    let own = collation == 0 || crate::coll::is_default_twin(ttype);
+    if own && crate::intl::tabled(charset) {
         Some(charset)
     } else {
         None

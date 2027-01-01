@@ -359,11 +359,8 @@ both "CONTAINING under each ICU collation" \
   "SELECT ID FROM T WHERE CI CONTAINING 'PPL' ORDER BY ID;
    SELECT ID FROM T WHERE UC CONTAINING 'PPL' ORDER BY ID;
    SELECT ID FROM T WHERE AI CONTAINING 'PPL' ORDER BY ID;"
-# ...but not under PXW_INTL: CONTAINING reads the collation's CANONICAL
-# form after the upcase, and a NARROW collation's canonical is its own
-# table, which this server has not converted. Upper-casing alone would
-# be a guess about what that table says.
-refuses "CONTAINING under PXW_INTL - its canonical table is not converted" \
+# ...and under PXW_INTL, whose canonical form is its own table's
+both "CONTAINING under PXW_INTL" \
   "SELECT ID FROM T WHERE W CONTAINING 'PPL' ORDER BY ID;"
 both "SIMILAR TO" "SELECT ID FROM T WHERE CI SIMILAR TO 'A.*' ORDER BY ID;"
 # PROMOTED 2026-09-26 (serve-real-collkey): the surviving spelling IS

@@ -10575,7 +10575,7 @@ pub fn index_itype(d: &Descriptor) -> Option<u16> {
         // engine's.
         dtype::TEXT | dtype::VARYING if crate::intl::collation_id(d.sub_type) != 0 => {
             let itype = btw::IDX_OFFSET_INTL.checked_add(u16::try_from(d.sub_type).ok()?)?;
-            btw::intl_icu_ttype(itype)?;
+            btw::intl_icu_ttype(itype).or_else(|| btw::intl_binary_charset(itype).map(u16::from))?;
             itype
         }
         // the TEXT key type is the column's SET (DFW_assign_index_type,

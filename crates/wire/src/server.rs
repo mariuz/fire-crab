@@ -160970,6 +160970,7 @@ fn value_icu_coll(e: &Expr, descs: &[Descriptor]) -> Result<Option<u16>, ()> {
     if let Some(tt) = explicit_collate_of(e, descs) {
         return match fire_crab_ods::intl::collation_id(tt as i16) {
             0 => Ok(None),
+            _ if fire_crab_ods::coll::is_default_twin(tt) => Ok(None),
             _ if icu(tt) => Ok(Some(tt)),
             _ => Err(()),
         };
@@ -160983,6 +160984,7 @@ fn value_icu_coll(e: &Expr, descs: &[Descriptor]) -> Result<Option<u16>, ()> {
     };
     match tt {
         Some(tt) if fire_crab_ods::intl::collation_id(tt as i16) == 0 => Ok(None),
+        Some(tt) if fire_crab_ods::coll::is_default_twin(tt) => Ok(None),
         Some(tt) if icu(tt) => Ok(Some(tt)),
         _ => Err(()),
     }

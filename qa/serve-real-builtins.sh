@@ -624,8 +624,8 @@ pinb '11 an expression key' 'SELECT LISTAGG(ID) WITHIN GROUP (ORDER BY MOD(ID, 3
      'LIST|<blob>|LIST:|3,1,4,2,5'
 pinb '11 mixed case, in a WHERE-filtered set' 'SELECT ListAgg (V) FROM T WHERE ID = 1;' \
      'LIST|<blob>|LIST:|b'
-rec  '11 RECORDED a non-ASCII separator under a NONE attachment joins its UTF-8 spelling - LIST'"'"'s own fold (master'"'"'s LIST(V, '"'"'é'"'"') the same)' 'SELECT LISTAGG(V, '"'"'é'"'"') WITHIN GROUP (ORDER BY ID DESC) FROM T;' \
-     'LIST|<blob>|LIST:|décéaéb' 'LIST|<blob>|LIST:|dÃ©cÃ©aÃ©b' sessb
+pinb '11 a non-ASCII separator under a NONE attachment joins its bytes' 'SELECT LISTAGG(V, '"'"'é'"'"') WITHIN GROUP (ORDER BY ID DESC) FROM T;' \
+     'LIST|<blob>|LIST:|décéaéb'
 rec  '11 RECORDED a key in a single-byte page'"'"'s order is not modelled' 'SELECT LISTAGG(ID) WITHIN GROUP (ORDER BY W) FROM T;' \
      'LIST|0:1|LIST:|3,4,2,5,1' 'Statement failed, SQLSTATE = 42000|Dynamic SQL Error'
 pin  'CONTROL 11 the word inside a string is left alone' 'SELECT '"'"'listagg('"'"' || V || '"'"')'"'"' FROM T WHERE ID = 1;' \
