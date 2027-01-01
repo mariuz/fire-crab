@@ -2648,6 +2648,8 @@ The upstream suite: 1139 of 2893.
   grantor, itself included (`GRANT failed / Only SYSDBA or user with privilege USE_GRANTED_BY_CLAUSE can use GRANTED
   BY clause`); the grant-option check stays the session user's; the name is stored unchecked; a REVOKE takes the
   named grantor's rows.
+- **Fixed**: `GROUP BY X` in a derived table, where X names both an item and a column (`SELECT ID / 10 ID, COUNT(*)
+  .. GROUP BY ID`), grouped by the column: as many groups as it has values, where the engine has one for each item.
 - **Fixed** a GRANT or REVOKE on a missing table, procedure or function answered a bare `Dynamic SQL Error`; it is
   the engine's `GRANT failed / Table "PUBLIC"."T" does not exist` (and the procedure's and function's).
 - **Converted** `ALTER CHARACTER SET <cs> SET DEFAULT COLLATION <coll>` with the engine's unknown-set (2C000) and
