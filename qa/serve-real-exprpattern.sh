@@ -30,8 +30,7 @@
 # THIS SLICE WAS `LIKE` ONLY. STARTING WITH, CONTAINING (a84b09f) and
 # SIMILAR TO (d7b5a77) have since been implemented too, and the cells that
 # recorded them as gaps went red and were promoted. Nothing in this gate is
-# a `LIKE`-family gap any more; the two `gap` cells that remain are the
-# unrelated `IS UNKNOWN` refusal and the COLLATE-canonical left side.
+# a `LIKE`-family gap any more.
 #
 # Usage: qa/serve-real-exprpattern.sh [port]   (default 4361)
 set -u
@@ -217,7 +216,7 @@ agree "u LIKE 'caf!%' ESCAPE literal" "select id from t where u like 'caf!%' esc
 agree "u LIKE NULL"                   "select id from t where u like null order by id;"
 
 echo "-- 6. DELIBERATE DECLINES: shapes this slice refuses on purpose --"
-gap "a COLLATE-canonical left side" \
+agree "a COLLATE-canonical left side" \
     "select id from t where ci collate unicode_ci like pu order by id;"
 
 # PROMOTED, and this is what those cells were for. The LIKE slice recorded

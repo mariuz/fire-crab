@@ -179,11 +179,10 @@ agree "cnt n STARTING WITH pre (carrier value, real pattern)" \
 agree_raise "u STARTING WITH pren (real value, carrier pattern - BOTH raise 22000 Malformed string)" \
     "select id from t where u starting with pren order by id;"
 
-# STILL A GAP on 2026-09-20 (re-measured): the engine answers N2 for both and
-# this server refuses. This is the last recorded boundary left in this gate.
-echo "-- 6. a COLLATE-canonical left side: still refused (the !is_cmp guard) --"
-gap "ci CONTAINING sub"               "select count(*) n from t where ci containing sub;"
-gap "ci STARTING WITH pre"            "select count(*) n from t where ci starting with pre;"
+# Refused until v0.5.101.
+echo "-- 6. a COLLATE-canonical left side --"
+agree "ci CONTAINING sub"               "select count(*) n from t where ci containing sub;"
+agree "ci STARTING WITH pre"            "select count(*) n from t where ci starting with pre;"
 
 echo "-- 7. NO TRANSCODE: the same statement under all three attachments --"
 agree "u CONTAINING sub @NONE"        "select id from t where u containing sub order by id;" NONE
