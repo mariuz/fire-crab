@@ -23,8 +23,7 @@
 //! other direction.
 
 use fire_crab_ods::{
-    decode_record, read_blob_content, relation_columns, relation_data_pages,
-    resolve_relation, system_relation_formats, visible_rows, DataPage, TipChain,
+    decode_record, read_blob_content, relation_data_pages, system_relation_formats, visible_rows, DataPage, TipChain,
     Value,
 };
 use fire_crab_ods::sortrec::{self, SlotDesc, TieField, NO_SCALE};
@@ -36,7 +35,10 @@ use fire_crab_ods::sortrec::{self, SlotDesc, TieField, NO_SCALE};
 /// drift in lockstep by sharing a constant.
 pub mod cvt_datetime;
 mod joins;
+mod local;
 mod views;
+use local::{relation_columns, resolve_relation};
+pub use local::set_context_functions;
 pub use views::{expand_views, number_texts, place_procedures, reads_one_of, view_names, ViewsRead};
 
 mod blr {
@@ -599,6 +601,8 @@ pub enum Stmt {
     Raise(Option<(String, Raised)>),
     /// blr_init_variable: the variable takes its column's default, or NULL
     InitVariable(u16),
+    /// blr_dcl_local_table: a table of the body's own ([local])
+    Declared(std::sync::Arc<str>),
     Begin(Vec<Stmt>),
     /// blr_label: the number only matters to blr_leave, which slice 1
     /// does not execute - kept for the day it does
@@ -704,6 +708,7 @@ struct OpenCursor {
     settled: bool,
     /// how much this request had written when it was last looked at
     looked: usize,
+    looked_local: usize,
     /// the records it has been on
     seen: Vec<u64>,
     /// the row it stands on as it was fetched
@@ -780,7 +785,7 @@ fn assigned_in(s: &Stmt, out: &mut std::collections::HashSet<u16>) {
         Stmt::Assign(_, t) => to(t),
         Stmt::CallSub(_, _, targets) => targets.iter().for_each(to),
         Stmt::Modify { ret, .. } | Stmt::Store { ret, .. } | Stmt::Erase { ret, .. } => ret.iter().for_each(|(_, t)| to(t)),
-        Stmt::Open(..) | Stmt::Close(_) => {}
+        Stmt::Open(..) | Stmt::Close(_) | Stmt::Declared(_) => {}
         Stmt::InitVariable(n) => {
             out.insert(*n);
         }
@@ -1427,6 +1432,9 @@ pub struct Request {
     /// the body holds a writing statement ([parse_writing] only): it
     /// runs through [execute_writing], against an overlay
     pub writes: bool,
+    /// ...and one of the database's tables: not only, from a nested routine,
+    /// a declared table of the body around it
+    pub(crate) reaches: bool,
     /// every statement of `body` in the order a walk meets them, with
     /// the offset of its verb in the BLR ([statement_offsets])
     pub order: Vec<(u32, std::mem::Discriminant<Stmt>)>,
@@ -1570,6 +1578,7 @@ struct P<'a> {
     var_rules: Vec<(u16, std::sync::Arc<Rule>)>,
     /// whose body it is, for the names in its debug blob
     of: Body<'a>,
+    locals: local::Locals,
 }
 
 impl<'a> P<'a> {
@@ -1951,6 +1960,10 @@ impl<'a> P<'a> {
                 let (name, context) = self.relation3()?;
                 JoinSource::Rel(JoinStream { name, context })
             }
+            local::TABLE => {
+                let (name, context) = self.local_table_id()?;
+                JoinSource::Rel(JoinStream { name, context })
+            }
             blr::RS_STREAM => JoinSource::Nested(Box::new(self.rs_stream()?)),
             blr::TABLE_VALUE_FUN => JoinSource::Nested(Box::new(self.series()?)),
             v @ (blr::PROCEDURE | blr::PROCEDURE2 | blr::PROCEDURE3 | blr::PROCEDURE4 | blr::SUBPROC | blr::SELECT_PROCEDURE) => JoinSource::Nested(Box::new(self.procedure(v)?)),
@@ -2016,7 +2029,11 @@ impl<'a> P<'a> {
             }
             blr::FID => {
                 let ctx = self.u8()?;
-                Ok(Expr::Fid(ctx, self.u16()?))
+                let field = self.u16()?;
+                Ok(match self.local_column(ctx, field)? {
+                    Some(name) => Expr::Field(ctx, name),
+                    None => Expr::Fid(ctx, field),
+                })
             }
             verb @ (blr::DEFAULT | blr::DEFAULT2) => {
                 // (PUBLIC, which the compiler leaves unnamed)
@@ -2326,6 +2343,9 @@ impl<'a> P<'a> {
                 for _ in 0..n {
                     args.push(self.expr()?);
                 }
+                if matches!(name.as_str(), "RDB$GET_CONTEXT" | "RDB$SET_CONTEXT") {
+                    self.locals.asks_context = true;
+                }
                 Ok(Expr::SysFn(name, args))
             }
             other => Err(format!("value verb {} unconverted", other)),
@@ -2418,6 +2438,10 @@ impl<'a> P<'a> {
             }
             blr::RELATION3 => {
                 let (name, context) = self.relation3()?;
+                Stream::Relation { name, context }
+            }
+            local::TABLE => {
+                let (name, context) = self.local_table_id()?;
                 Stream::Relation { name, context }
             }
             blr::RS_STREAM => self.rs_stream()?,
@@ -2743,6 +2767,7 @@ impl<'a> P<'a> {
                 blr::WRITELOCK if self.allow_writes => {
                     lock = true;
                     self.writes = true;
+                    self.locals.reaches = true;
                 }
                 blr::FIRST => first = Some(self.expr()?),
                 blr::SKIP => skip = Some(self.expr()?),
@@ -2893,6 +2918,14 @@ impl<'a> P<'a> {
                 }
                 Target::Field(ctx, name)
             }
+            blr::FID => {
+                let ctx = self.u8()?;
+                let field = self.u16()?;
+                match self.local_column(ctx, field)? {
+                    Some(name) if self.field_target == Some(ctx) => Target::Field(ctx, name),
+                    _ => return Err("assignment to a field by its number - unconverted".into()),
+                }
+            }
             other => return Err(format!("assign target {} unconverted", other)),
         })
     }
@@ -2992,12 +3025,14 @@ impl<'a> P<'a> {
             Some(_) => self.name_rules(0).unwrap_or_default().into_iter().find(|n| (n.0, &n.1) == (function, &name)).map(|n| n.2),
             None => None,
         };
-        let request = parse_as(body, self.allow_writes, self.names, Body::Map(function, blob.as_deref().unwrap_or(&[])))?;
+        let request = self.locals.nested(|| parse_as(body, self.allow_writes, self.names, Body::Map(function, blob.as_deref().unwrap_or(&[]))))?;
         if !request.subs.is_empty() {
             return Err("a routine nested in a nested one".into());
         }
         self.uses_generators |= request.uses_generators;
         self.writes |= request.writes;
+        self.locals.reaches |= request.reaches;
+        self.ahead |= request.only_here;
         self.calls.extend(request.calls.iter().cloned());
         self.streamed |= request.streamed;
         Ok(SubRoutine { name, function, request, defaults, inputs: names, columns, places: Vec::new() })
@@ -3059,7 +3094,10 @@ impl<'a> P<'a> {
     #[inline(never)]
     fn handled(&mut self) -> Result<Stmt, String> {
             // BlockNode::parse: the action, then handlers to blr_end
-            let action = Box::new(self.stmt()?);
+            self.locals.handled += 1;
+            let action = self.stmt();
+            self.locals.handled -= 1;
+            let action = Box::new(action?);
             let mut handlers = Vec::new();
             loop {
                 if self.b.get(self.i) == Some(&blr::END) {
@@ -3114,9 +3152,12 @@ impl<'a> P<'a> {
     fn other_stmt(&mut self, verb: u8) -> Result<Stmt, String> {
         match verb {
             blr::CONTINUE_LOOP => Ok(Stmt::Continue(self.u8()?)),
+            local::DECLARE_TABLE => self.declared_table(),
+            local::OUTER_MAP => self.outer_map(),
+            local::AUTO_TRANS => self.autonomous(),
             blr::FOR_RANGE => self.for_range(None),
             // `.. WHERE CURRENT OF`: the record a loop around it stands on
-            verb @ (blr::MODIFY | blr::MODIFY2 | blr::ERASE) if self.allow_writes && self.field_target.is_none() => {
+            verb @ (blr::MODIFY | blr::MODIFY2 | blr::ERASE) if self.field_target.is_none() => {
                 let context = self.b.get(self.i).copied().ok_or("BLR ended")?;
                 let relation = self
                     .loops
@@ -3131,9 +3172,12 @@ impl<'a> P<'a> {
                         })
                     })
                     .ok_or("a positioned write outside a loop over its relation unconverted")?;
+                if !self.allow_writes && !local::is_local(&relation) {
+                    return Err(format!("statement verb {} unconverted", verb));
+                }
                 let under = *self.open.last().ok_or("no open statement")?;
+                self.writes_to(&relation);
                 let s = self.write_statement(verb, relation, context, under)?;
-                self.writes = true;
                 Ok(if self.merging { s } else { Stmt::Positioned(Box::new(s)) })
             }
             // blr_dcl_cursor: kept for the OPENs, no statement itself
@@ -3262,6 +3306,11 @@ impl<'a> P<'a> {
                 let from = self.expr()?;
                 // (`<parameter> -> blr_null`: read for its type's checks)
                 if self.names.is_some() && self.b.get(self.i) == Some(&blr::NULL) {
+                    // (a context function called as a statement)
+                    if matches!(&from, Expr::SysFn(..)) && self.locals.asks_context {
+                        self.i += 1;
+                        return Ok(Stmt::If(Bool::Missing(from), Box::new(Stmt::Begin(Vec::new())), None));
+                    }
                     let Expr::Parameter(0, slot) = from else {
                         return Err("a value read for nothing - unconverted".into());
                     };
@@ -3277,7 +3326,7 @@ impl<'a> P<'a> {
             blr::STALL => Ok(Stmt::Stall),
             // StoreNode::parse: the target relation, then the statement
             // that fills the new record - `INSERT .. VALUES`
-            verb @ (blr::STORE | blr::STORE2) if self.allow_writes => {
+            verb @ (blr::STORE | blr::STORE2) if self.allow_writes || self.store_is_local() => {
                 let upsert = std::mem::take(&mut self.upsert);
                 let (relation, context) = match self.u8()? {
                     blr::RELATION => {
@@ -3290,6 +3339,7 @@ impl<'a> P<'a> {
                         (name, self.u8()?)
                     }
                     blr::RELATION3 => self.relation3()?,
+                    local::TABLE => self.local_table_id()?,
                     other => return Err(format!("blr_store target {} unconverted", other)),
                 };
                 let before = self.rses;
@@ -3319,13 +3369,13 @@ impl<'a> P<'a> {
                 }
                 // (an UPDATE OR INSERT the interpreter has no text form of)
                 self.ahead |= upsert && (subquery || !ret.is_empty());
-                self.writes = true;
+                self.writes_to(&relation);
                 Ok(Stmt::Store { relation, context, sets, ret })
             }
             // SavepointEncloseNode::parse: a statement, then blr_end_savepoint.
             // DSQL wraps each writing statement of a block that has error
             // handlers in one (SavepointEncloseNode::make)
-            blr::START_SAVEPOINT if self.allow_writes => {
+            blr::START_SAVEPOINT => {
                 let inner = self.stmt()?;
                 if self.u8()? != blr::END_SAVEPOINT {
                     return Err("blr_start_savepoint without its blr_end_savepoint".into());
@@ -3418,6 +3468,7 @@ impl<'a> P<'a> {
         if org != context {
             return Err("blr_modify of another stream than its loop's unconverted".into());
         }
+        self.stands_on(new, &relation);
         self.positioned_marks()?;
         let before = self.rses;
         let prev = self.field_target.replace(new);
@@ -3509,9 +3560,6 @@ impl<'a> P<'a> {
     ///   - the statement under the loop is the modify or the erase of
     ///     that very stream.
     fn writing_for(&mut self) -> Result<Stmt, String> {
-        if !self.allow_writes {
-            return Err("a writing loop (blr_marks) unconverted".into());
-        }
         self.i += 1; // blr_marks
         let (len, marks) = (self.u8()?, self.u8()?);
         if len != 1 || !matches!(marks, 4 | 6) {
@@ -3538,9 +3586,13 @@ impl<'a> P<'a> {
         let Some(JoinSource::Rel(target)) = streams.last() else {
             return Err("a MERGE into no relation unconverted".into());
         };
+        if !self.allow_writes && !local::is_local(&target.name) {
+            return Err("a writing loop (blr_marks) unconverted".into());
+        }
         // (the source interpreter runs no MERGE)
         self.ahead = true;
         let depth = self.loops.len();
+        let into = target.name.clone();
         self.loops.push((target.context, target.name.clone()));
         let (around, before) = (std::mem::replace(&mut self.merging, true), self.rses);
         let body = self.stmt();
@@ -3551,7 +3603,7 @@ impl<'a> P<'a> {
         if reads && returns_subquery(&body) {
             return Err("a subquery in a MERGE's RETURNING unconverted".into());
         }
-        self.writes = true;
+        self.writes_to(&into);
         Ok(Stmt::For(None, rse, Box::new(Stmt::Merge(Box::new(body), reads))))
     }
 
@@ -3562,6 +3614,10 @@ impl<'a> P<'a> {
             return Err("a writing loop over more than one relation unconverted".into());
         };
         let (relation, context) = (name.clone(), *context);
+        if !self.allow_writes && !local::is_local(&relation) {
+            return Err("a writing loop (blr_marks) unconverted".into());
+        }
+        let into = relation.clone();
         // (singular: RETURNING .. INTO, one record or an error)
         let erase2 = rse.singular && self.b.get(self.i) == Some(&blr::BEGIN);
         // (the source interpreter has no ORDER BY .. ROWS on a write)
@@ -3599,7 +3655,7 @@ impl<'a> P<'a> {
         if let Some(entry) = self.order.get_mut(under) {
             entry.1 = Some(std::mem::discriminant(&body));
         }
-        self.writes = true;
+        self.writes_to(&into);
         Ok(Stmt::For(None, rse, Box::new(body)))
     }
 }
@@ -5567,6 +5623,8 @@ fn coerce_approx(v: Value, slot: Option<&MsgSlot>) -> Result<Value, String> {
     let to_f64 = as_double;
     match (dt, &v) {
         (_, Value::Null) => Ok(v),
+        (blr::DT_DOUBLE, Value::Text(t)) => text_double(t).map(Value::Double),
+        (blr::DT_FLOAT, Value::Text(t)) => text_double(t).map(|x| Value::Float(x as f32)),
         (blr::DT_DOUBLE, _) => to_f64(&v).map(Value::Double).ok_or_else(|| "assignment into a DOUBLE unconverted".into()),
         (blr::DT_FLOAT, _) => to_f64(&v).map(|x| Value::Float(x as f32)).ok_or_else(|| "assignment into a FLOAT unconverted".into()),
         (blr::DT_SHORT | blr::DT_LONG | blr::DT_INT64, Value::Double(_) | Value::Float(_))
@@ -5607,18 +5665,41 @@ fn text_exact(t: &str) -> Result<Value, String> {
         Some(b'+') => (false, &s[1..]),
         _ => (false, s),
     };
-    let (whole, part) = digits.split_once('.').unwrap_or((digits, "0"));
-    let plain = |d: &str| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit());
-    if plain(whole) && plain(part) && whole.len() + part.len() <= 18 {
-        let part = if digits.contains('.') { part } else { "" };
+    let (whole, part) = digits.split_once('.').unwrap_or((digits, ""));
+    let plain = |d: &str| d.bytes().all(|b| b.is_ascii_digit());
+    if plain(whole) && plain(part) && !(whole.is_empty() && part.is_empty()) && whole.len() + part.len() <= 18 {
         let raw: i64 = format!("{whole}{part}").parse().map_err(|_| "a text that is no number unconverted")?;
         return Ok(scaled(if minus { -raw } else { raw }, -(part.len() as i8)));
     }
-    // (INF and NAN are words some numbers know)
-    if s.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() && !b"iInN".contains(&b)) {
-        return Err(format!("conversion error from string \"{}\"", t));
+    Err(no_number(t))
+}
+
+/// A text [text_exact] and [text_double] do not read: the engine's error
+/// where a letter no number holds is in it, else a refusal.
+fn no_number(t: &str) -> String {
+    let s = t.trim_matches(' ');
+    let digits = s.trim_start_matches(['-', '+']);
+    if s.is_empty() {
+        return format!("conversion error from string \"{}\"", t);
     }
-    Err("a text of this spelling assigned to a number - unconverted".into())
+    let hex = digits.get(..2).is_some_and(|h| h.eq_ignore_ascii_case("0x"));
+    // (INF and NAN are words some numbers know)
+    let word = digits.bytes().next().is_some_and(|b| b"iInN".contains(&b));
+    if !hex && !word && s.bytes().any(|b| b.is_ascii_alphabetic() && !b"eE".contains(&b)) {
+        return format!("conversion error from string \"{}\"", t);
+    }
+    "a text of this spelling assigned to a number - unconverted".into()
+}
+
+/// The double a text of up to fifteen plain digits spells.
+fn text_double(t: &str) -> Result<f64, String> {
+    let s = t.trim_matches(' ');
+    let digits = s.strip_prefix(['-', '+']).unwrap_or(s);
+    let plain = digits.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    if plain && digits.len() <= 16 && digits.matches('.').count() <= 1 && digits.bytes().any(|b| b.is_ascii_digit()) {
+        return s.parse().map_err(|_| no_number(t));
+    }
+    Err(no_number(t))
 }
 
 fn coerce_num(v: Value, slot: Option<&MsgSlot>) -> Result<Value, String> {
@@ -5751,7 +5832,7 @@ thread_local! {
 /// executor's surface is an Err, which the caller turns into "outside"
 /// so the source interpreter runs the body instead.
 pub fn parse_value_blr(blr_bytes: &[u8]) -> Result<Expr, String> {
-    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, long_literals: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, recursing: false, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names: None, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Unnamed };
+    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, long_literals: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, recursing: false, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names: None, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Unnamed, locals: local::Locals::new() };
     if !p.version5()? {
         return Err("computed blr is not blr_version5 - unconverted".into());
     }
@@ -5794,7 +5875,7 @@ pub fn parse_writing(blr_bytes: &[u8]) -> Result<Request, String> {
 }
 
 fn parse_as<'a>(blr_bytes: &'a [u8], allow_writes: bool, names: Option<(&'a fire_crab_ods::Image, usize)>, of: Body<'a>) -> Result<Request, String> {
-    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, long_literals: 0, uses_generators: false, allow_writes, writes: false, rses: 0, recursing: false, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names: None, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Unnamed };
+    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, long_literals: 0, uses_generators: false, allow_writes, writes: false, rses: 0, recursing: false, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names: None, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Unnamed, locals: local::Locals::new() };
     (p.names, p.of) = (names, of);
     if !p.version5()? {
         return Err("not blr_version5 - unconverted".into());
@@ -5887,6 +5968,7 @@ fn parse_as<'a>(blr_bytes: &'a [u8], allow_writes: bool, names: Option<(&'a fire
     if p.i != p.b.len() {
         return Err("bytes after blr_eoc".into());
     }
+    p.context_allowed(!subs.is_empty())?;
     let mut all = vec![Stmt::Begin(body)];
     all.extend(tail);
     // (the two begins made here are statements of the tree too, ahead of
@@ -5904,6 +5986,7 @@ fn parse_as<'a>(blr_bytes: &'a [u8], allow_writes: bool, names: Option<(&'a fire
         body: Stmt::Begin(all),
         uses_generators: p.uses_generators,
         writes: p.writes,
+        reaches: p.locals.reaches,
         order,
         subs,
         only_here: !p.series.is_empty() || p.ahead,
@@ -5963,7 +6046,7 @@ pub fn parse_trigger_in(file: &fire_crab_ods::Image, page_size: usize, blr_bytes
 }
 
 fn parse_trigger_as<'a>(blr_bytes: &'a [u8], names: Option<(&'a fire_crab_ods::Image, usize)>, debug: &'a [u8]) -> Result<Trigger, String> {
-    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, long_literals: 0, uses_generators: false, allow_writes: true, writes: false, rses: 0, recursing: false, field_target: None, trigger: true, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Map(false, debug) };
+    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, long_literals: 0, uses_generators: false, allow_writes: true, writes: false, rses: 0, recursing: false, field_target: None, trigger: true, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Map(false, debug), locals: local::Locals::new() };
     if !p.version5()? {
         return Err("not blr_version5 - unconverted".into());
     }
@@ -6021,6 +6104,7 @@ fn parse_trigger_as<'a>(blr_bytes: &'a [u8], names: Option<(&'a fire_crab_ods::I
     if p.uses_generators {
         return Err("a trigger that advances a generator - unconverted".into());
     }
+    p.context_allowed(false)?;
     let body = Stmt::Begin(body);
     // (the begin made here is a statement of the tree too)
     let mut order = vec![(0, std::mem::discriminant(&body))];
@@ -6855,7 +6939,7 @@ impl FieldWalker {
             }
             Stmt::Raise(Some((_, Raised::Message(x)))) => self.expr(x),
             Stmt::Raise(Some((_, Raised::Values(values)))) => values.iter().for_each(|x| self.expr(x)),
-            Stmt::Stall | Stmt::Leave(_) | Stmt::Continue(_) | Stmt::CheckViolated | Stmt::Raise(_) | Stmt::InitVariable(_) => {}
+            Stmt::Stall | Stmt::Leave(_) | Stmt::Continue(_) | Stmt::CheckViolated | Stmt::Raise(_) | Stmt::InitVariable(_) | Stmt::Declared(_) => {}
         }
     }
 }
@@ -8985,6 +9069,32 @@ const WRITTEN_TXN: u64 = u64::MAX;
 /// records).
 const NEW_RECORD: u64 = 1 << 62;
 
+/// A column as an assignment's target, where its type is one written.
+fn slot_of(d: &fire_crab_ods::format::Descriptor) -> Option<MsgSlot> {
+    use fire_crab_ods::format::dtype;
+    let (dt, length) = match d.dtype {
+        dtype::SHORT => (blr::DT_SHORT, 2),
+        dtype::LONG => (blr::DT_LONG, 4),
+        dtype::INT64 => (blr::DT_INT64, 8),
+        dtype::DOUBLE if d.scale == 0 => (blr::DT_DOUBLE, 8),
+        dtype::TEXT => (blr::DT_TEXT2, d.length),
+        dtype::VARYING => (blr::DT_VARYING2, d.length.saturating_sub(2)),
+        dtype::SQL_DATE => (blr::DT_SQL_DATE, 4),
+        dtype::SQL_TIME => (blr::DT_SQL_TIME, 4),
+        dtype::TIMESTAMP => (blr::DT_TIMESTAMP, 8),
+        dtype::BOOLEAN => (blr::DT_BOOL, 1),
+        _ => return None,
+    };
+    let text = matches!(d.dtype, dtype::TEXT | dtype::VARYING);
+    Some(MsgSlot {
+        dtype: dt,
+        length,
+        scale: if text { 0 } else { d.scale },
+        ttype: if text { d.sub_type as u16 } else { 0 },
+        blob_sub: 0,
+    })
+}
+
 /// What makes a relation one this executor writes: nothing the engine
 /// would run or check beside the write itself.
 struct Writable {
@@ -9166,6 +9276,8 @@ struct Exec<'a> {
     /// found ([Exec::plain_totals])
     hits: Option<Option<Vec<u64>>>,
     changes: Vec<Change>,
+    /// the writes of declared tables, which are on no list
+    local_writes: usize,
     affected: Affected,
     /// blr_for loops open around the statement running now
     for_depth: usize,
@@ -9588,7 +9700,7 @@ pub fn bind_and_execute_mode(
     // the flag is saved and restored around it, so a nested call (a user
     // function run inside the request) neither clears an outer hit nor
     // leaks its own
-    if request.writes {
+    if request.reaches {
         // its writes would be dropped on the floor
         return Err("a writing request through the read-only entry - unconverted".into());
     }
@@ -9694,6 +9806,7 @@ fn bind_and_execute_mode_inner(
         keep: None,
         hits: None,
         changes: Vec::new(),
+        local_writes: 0,
         affected: Affected::default(),
         for_depth: 0,
         writable: Default::default(),
@@ -9771,6 +9884,7 @@ fn bind_and_execute_mode_inner(
         needs: request.needs(),
         kept: request.kept().loops.clone(),
     };
+    let _tables = local::Ends(local::frame_mark());
     // (the generators first: a request that RAISES has advanced them
     // all the same - they are no part of what an error undoes)
     let ran = match fired {
@@ -9851,6 +9965,7 @@ fn statement_offsets(body: &Stmt, order: &[(u32, std::mem::Discriminant<Stmt>)],
             | Stmt::Open(..)
             | Stmt::Close(_)
             | Stmt::Fetch(..)
+            | Stmt::Declared(_)
             | Stmt::InitVariable(_) => {}
         }
         Some(())
@@ -10020,6 +10135,7 @@ pub fn execute_trigger_values(
         body: Stmt::Begin(Vec::new()),
         uses_generators: false,
         writes: true,
+        reaches: true,
         order: Vec::new(),
         subs: Default::default(),
         only_here: true,
@@ -10250,11 +10366,13 @@ impl<'a> Exec<'a> {
         let unchecked = std::mem::take(&mut self.unchecked);
         FN_DEPTH.with(|c| c.set(depth + 1));
         let call = self.save_enter(SaveKind::Call);
+        let tables = local::frame_mark();
         let ran = self.stmt(&request.body);
         match &ran {
             Ok(()) => self.save_leave(call),
             Err(_) => self.save_rollback(call),
         }
+        self.end_tables(tables);
         FN_DEPTH.with(|c| c.set(depth));
         let stopped_at = self.at;
         (self.marked, self.at) = place;
@@ -10506,6 +10624,7 @@ impl<'a> Exec<'a> {
                     return Err(e);
                 }
             }
+            Stmt::Declared(name) => self.begin_table(name)?,
             // InitVariableNode::execute
             Stmt::InitVariable(var) => {
                 let defaults = self.var_defaults.clone();
@@ -10583,7 +10702,7 @@ impl<'a> Exec<'a> {
             Stmt::Open(number, scrolls, rse, columns) => {
                 self.sort_fields = collect_sort_fields(rse, columns);
                 let (vars, parameters) = read_by(rse);
-                let mut cursor = OpenCursor { rows: Vec::new().into_iter(), at: None, ended: false, given: Vec::new(), input: None, judged: None, passed: 0, scroll: scrolls.then(|| Scroll { rows: None, at: -1 }), lock: None, rse: None, settled: false, looked: self.changes.len(), seen: Vec::new(), stood: None, stored: false };
+                let mut cursor = OpenCursor { rows: Vec::new().into_iter(), at: None, ended: false, given: Vec::new(), input: None, judged: None, passed: 0, scroll: scrolls.then(|| Scroll { rows: None, at: -1 }), lock: None, rse: None, settled: false, looked: self.changes.len(), looked_local: self.local_writes, seen: Vec::new(), stood: None, stored: false };
                 if matches!(rse.stream, Stream::Relation { .. }) {
                     cursor.rse = Some(rse.clone());
                 }
@@ -10639,6 +10758,12 @@ impl<'a> Exec<'a> {
                 }
                 self.affected = Affected::default();
                 let read = cursor.scroll.as_ref().is_some_and(|s| s.rows.is_some());
+                if cursor.looked_local != self.local_writes && !read {
+                    let over = cursor.rse.as_ref().is_some_and(|rse| matches!(&rse.stream, Stream::Relation { name, .. } if local::is_local(name)));
+                    if over {
+                        return Err("a declared table written under a cursor over it unconverted".into());
+                    }
+                }
                 if cursor.looked != self.changes.len() && cursor.rse.is_some() && !cursor.settled && !read {
                     self.catch_up(&mut cursor)?;
                 }
@@ -11385,6 +11510,9 @@ impl<'a> Exec<'a> {
                 if recno >= NEW_RECORD {
                     // a record this request stored: it is stored as changed
                     self.change_row((recno - NEW_RECORD) as usize, Some(std::sync::Arc::new(row.clone())));
+                } else if local::is_local_id(rel) {
+                    let kept = self.keep(&row)?;
+                    self.overlay_put(rel, recno, Some(kept));
                 } else {
                     self.conflict(rel, recno)?;
                     self.follow(rel, recno, Some(&row));
@@ -11397,7 +11525,7 @@ impl<'a> Exec<'a> {
                 self.referred_check(&w, &before, Some(&row))?;
                 self.affected.modified += 1;
                 self.merge_did(own, (0, 1, 0));
-                self.give_back(relation, *new, &row, ret)?;
+                self.give_back(relation, *new, &row, None, ret)?;
             }
             Stmt::Store { relation, context, sets, ret } => {
                 // A store under an open cursor. The engine fetches a row at a
@@ -11489,7 +11617,8 @@ impl<'a> Exec<'a> {
                 }
                 self.fire(&w, relation, true, 1, None, Some(&mut row))?;
                 self.constraints(rel, relation, &w, None, Some(&row))?;
-                let placed = self.place(rel, &row);
+                let private = local::is_local_id(rel);
+                let placed = if private { Some(self.next_local(rel)) } else { self.place(rel, &row) };
                 let kept = self.keep(&row)?;
                 match placed {
                     // it has a record number like any other: later reads find it there
@@ -11503,19 +11632,21 @@ impl<'a> Exec<'a> {
                         self.stored.insert(rel);
                     }
                 }
-                self.changes.push(Change { relation: relation.clone(), recno: None, row: Some(kept), placed });
+                if !private {
+                    self.changes.push(Change { relation: relation.clone(), recno: None, row: Some(kept), placed });
+                }
                 self.wrote();
                 self.forget_reads();
                 self.fire(&w, relation, false, 1, None, Some(&mut row))?;
                 self.affected.modified += 1;
                 self.merge_did(own != 0, (1, 0, 0));
-                self.give_back(relation, *context, &row, ret)?;
+                self.give_back(relation, *context, &row, placed.filter(|_| private), ret)?;
             }
             Stmt::Erase { relation, context, ret } => {
                 let own = self.merge_write;
                 let (rel, recno, before) = self.row_to_write(relation, *context)?;
                 // (its blr has the assignments before the erase)
-                self.give_back(relation, *context, &before, ret)?;
+                self.give_back(relation, *context, &before, None, ret)?;
                 self.affected.write = true;
                 let w = self.writable(relation)?;
                 self.fire(&w, relation, true, 3, Some(&before), None)?;
@@ -11523,6 +11654,8 @@ impl<'a> Exec<'a> {
                 if recno >= NEW_RECORD {
                     // a record this request stored: it is not stored at all
                     self.change_row((recno - NEW_RECORD) as usize, None);
+                } else if local::is_local_id(rel) {
+                    self.overlay_put(rel, recno, None);
                 } else {
                     self.conflict(rel, recno)?;
                     self.follow(rel, recno, None);
@@ -11552,7 +11685,7 @@ impl<'a> Exec<'a> {
     }
 
     /// RETURNING: values over the record just written, as its triggers left it.
-    fn give_back(&mut self, relation: &str, context: u8, row: &[Value], ret: &[(Expr, Target)]) -> Result<(), String> {
+    fn give_back(&mut self, relation: &str, context: u8, row: &[Value], recno: Option<u64>, ret: &[(Expr, Target)]) -> Result<(), String> {
         if ret.is_empty() {
             return Ok(());
         }
@@ -11561,7 +11694,7 @@ impl<'a> Exec<'a> {
             context,
             relation: Some(std::sync::Arc::from(relation)),
             row: std::sync::Arc::new(row.to_vec()),
-            recno: None,
+            recno,
             txn: None,
             slot_descs: None,
         });
@@ -13851,6 +13984,13 @@ impl<'a> Exec<'a> {
             return known.clone();
         }
         let (file, ps) = (self.file, self.page_size);
+        if let Some(t) = local::declared(name) {
+            let fids = t.columns.iter().enumerate().map(|(i, c)| (c.0.clone(), i)).collect();
+            let table = resolve_relation(file, ps, name)
+                .map(|rel| std::rc::Rc::new(Table { rel, formats: vec![(1, t.descs.clone())], descs: t.descs.clone(), fids }));
+            self.tables.insert(name.to_string(), table.clone());
+            return table;
+        }
         // (kept from request to request: a function called at each row is one)
         let table = fire_crab_ods::memo::memo(file, "exe::table", name, || {
             let rel = resolve_relation(file, ps, name)?;
@@ -13988,6 +14128,37 @@ impl<'a> Exec<'a> {
         let Some(table) = self.table(name) else { return Ok(None) };
         let Table { rel, formats, descs, fids } = &*table;
         let rel = *rel;
+        // a declared table: its rows are all this request's, and the keys it
+        // keeps of them the index
+        if let Some(t) = local::declared(name) {
+            use fire_crab_ods::format::dtype::{INT64, LONG, SHORT};
+            for c in &cs {
+                let Bool::Cmp(blr::EQL, x, y) = c else { continue };
+                let (field, val) = match (x, y) {
+                    (Expr::Field(cx, f), v) if *cx == context && key_value(v) => (f, v),
+                    (v, Expr::Field(cx, f)) if *cx == context && key_value(v) => (f, v),
+                    _ => continue,
+                };
+                let Some(fid) = fids.get(field.trim_end()).copied() else { continue };
+                let Some(d) = descs.get(fid).filter(|d| matches!(d.dtype, SHORT | LONG | INT64)) else { continue };
+                if !t.indexes.iter().any(|i| i.fields.first() == Some(&fid)) {
+                    continue;
+                }
+                let v = self.eval(val)?;
+                let found = match num_parts(&v) {
+                    Some((raw, sc)) => match exe_rescale(raw, sc, d.scale) {
+                        Some(r) if exe_rescale(r, d.scale, sc) == Some(raw) => self.written_with(rel, fid, d.scale, r),
+                        _ => Some(Vec::new()),
+                    },
+                    None if matches!(v, Value::Null) => Some(Vec::new()),
+                    None => continue,
+                };
+                let Some(found) = found else { continue };
+                self.keyed_contexts.insert(context);
+                return Ok(Some(self.through_written(rel, Vec::new(), found)));
+            }
+            return Ok(None);
+        }
         let Some(irt) = fire_crab_ods::btr::find_index_root(self.file, self.page_size, rel) else { return Ok(None) };
         let tips = self.tip_chain()?;
         for c in &cs {
@@ -14799,7 +14970,12 @@ impl<'a> Exec<'a> {
         if text.contains("CallSub(") {
             return Ok(true);
         }
+        let nested = matches!(call, Callee::Nested(_));
         for n in reads {
+            // (a stored one's own table is not the caller's, whatever it is)
+            if !nested && local::is_local(&n) {
+                continue;
+            }
             if self.names_view(&n) || self.table(&n).is_none() || written.contains(&n) {
                 return Ok(true);
             }
@@ -15327,6 +15503,7 @@ impl<'a> Exec<'a> {
 
     /// A record of the overlay written, what it replaced kept.
     fn overlay_put(&mut self, rel: u16, recno: u64, row: Option<std::sync::Arc<Vec<Value>>>) {
+        self.local_writes += local::is_local_id(rel) as usize;
         if let Some(row) = &row {
             for ((_, fid), keys) in self.written_keys.iter_mut().filter(|((r, _), _)| *r == rel) {
                 if keys.as_mut().is_some_and(|k| !k.put(*fid, recno, row)) {
@@ -15550,7 +15727,7 @@ impl<'a> Exec<'a> {
                         }
                         None => {
                             records.remove(&recno);
-                            if records.is_empty() {
+                            if records.is_empty() && !local::is_local_id(rel) {
                                 self.overlay.remove(&rel);
                             }
                         }
@@ -15630,6 +15807,9 @@ impl<'a> Exec<'a> {
             nulls.sort_unstable();
             if let Some(f) = nulls.first() {
                 let name = w.columns.iter().find(|c| c.0 == *f).map(|c| c.1.as_str()).ok_or("a column of no name unconverted")?;
+                if w.quoted.is_empty() {
+                    return Err(format!("{NOT_VALID_VAR}\"{}\", value \"*** null ***\"", name));
+                }
                 return Err(format!("validation error for column {}.\"{}\", value \"*** null ***\"", w.quoted, name));
             }
         }
@@ -16104,6 +16284,11 @@ impl<'a> Exec<'a> {
         if let Some(w) = self.writable.get(relation) {
             return Ok(w.clone());
         }
+        if let Some(t) = local::declared(relation) {
+            let w = self.writable_local(&t)?;
+            self.writable.insert(relation.to_string(), w.clone());
+            return Ok(w);
+        }
         let file = self.file;
         let w = fire_crab_ods::memo::memo(file, "exe::writable", relation, || self.writable_read(relation))?;
         self.writable.insert(relation.to_string(), w.clone());
@@ -16322,31 +16507,10 @@ impl<'a> Exec<'a> {
             .iter()
             .enumerate()
             .map(|(f, d)| {
-                use fire_crab_ods::format::dtype;
                 if computed.contains(&f) {
                     return None;
                 }
-                let (dt, length) = match d.dtype {
-                    dtype::SHORT => (blr::DT_SHORT, 2),
-                    dtype::LONG => (blr::DT_LONG, 4),
-                    dtype::INT64 => (blr::DT_INT64, 8),
-                    dtype::DOUBLE if d.scale == 0 => (blr::DT_DOUBLE, 8),
-                    dtype::TEXT => (blr::DT_TEXT2, d.length),
-                    dtype::VARYING => (blr::DT_VARYING2, d.length.saturating_sub(2)),
-                    dtype::SQL_DATE => (blr::DT_SQL_DATE, 4),
-                    dtype::SQL_TIME => (blr::DT_SQL_TIME, 4),
-                    dtype::TIMESTAMP => (blr::DT_TIMESTAMP, 8),
-                    dtype::BOOLEAN => (blr::DT_BOOL, 1),
-                    _ => return None,
-                };
-                let text = matches!(d.dtype, dtype::TEXT | dtype::VARYING);
-                Some(MsgSlot {
-                    dtype: dt,
-                    length,
-                    scale: if text { 0 } else { d.scale },
-                    ttype: if text { d.sub_type as u16 } else { 0 },
-                    blob_sub: 0,
-                })
+                slot_of(d)
             })
             .collect();
         // the unique indexes, whose keys every write is checked against
@@ -16552,11 +16716,13 @@ impl<'a> Exec<'a> {
             // the trigger's request runs under a savepoint of its own, and
             // an error it ends in undoes that before it goes on up (EXE_start)
             let call = self.save_enter(SaveKind::Call);
+            let tables = local::frame_mark();
             result = self.stmt(&t.body);
             match result {
                 Ok(()) => self.save_leave(call),
                 Err(_) => self.save_rollback(call),
             }
+            self.end_tables(tables);
             self.trigger_depth -= 1;
             self.needs = outer_needs;
             let frames = std::mem::replace(&mut self.frames, saved.0);
@@ -16610,7 +16776,7 @@ impl<'a> Exec<'a> {
         if !self.keys.contains_key(&(rel, ix.id)) {
             let asked = self.keys_asked.entry((rel, ix.id)).or_default();
             *asked += 1;
-            if *asked <= BY_INDEX_FIRST {
+            if *asked <= BY_INDEX_FIRST && !local::is_local_id(rel) {
                 if let Some(n) = self.key_uses_by_index(rel, relation, ix, key)? {
                     return Ok(n);
                 }
@@ -16783,6 +16949,9 @@ impl<'a> Exec<'a> {
     fn scan_relation_pages(&mut self, name: &str, wanted: Option<&[bool]>, pages: std::ops::Range<usize>, keep: Option<&Keep>) -> Result<(Vec<RowHit>, bool), String> {
         let rel = resolve_relation(self.file, self.page_size, name)
             .ok_or_else(|| format!("relation {} not found", name))?;
+        if local::is_local_id(rel) {
+            return Ok((self.local_rows(rel, keep), false));
+        }
         self.has_pages(rel, name)?;
         if self.stored.contains(&rel) && !self.write_scan {
             return Err("a scan of a relation this request stored into unconverted".into());
@@ -17963,7 +18132,9 @@ impl<'a> Exec<'a> {
                     // and WHERE it raises depends on the engine's summation
                     // order over the sorted input (aggfold: -max, max, ..
                     // raises on the engine, folds to 0 here)
-                    (Fold::Sum(_) | Fold::Avg(_), _, Some(Value::Int128(..))) => {
+                    // (the one group of a request without GROUP BY is summed
+                    // as it is read)
+                    (Fold::Sum(_) | Fold::Avg(_), _, Some(Value::Int128(..))) if !agg.group_by.is_empty() => {
                         return Err("SUM / AVG over an INT128 operand unconverted".into());
                     }
                     // a DECFLOAT operand switches an exact SUM / AVG fold
@@ -18953,7 +19124,10 @@ impl<'a> Exec<'a> {
             }
             Expr::SysFn(name, args) => {
                 let vals = args.iter().map(|a| self.eval(a)).collect::<Result<Vec<_>, _>>()?;
-                let v = sys_fn(name, &vals)?;
+                let v = match name.as_str() {
+                    "RDB$GET_CONTEXT" | "RDB$SET_CONTEXT" => local::context_function(name == "RDB$SET_CONTEXT", &vals)?,
+                    _ => sys_fn(name, &vals)?,
+                };
                 if matches!(name.as_str(), "MAXVALUE" | "MINVALUE") { self.of_list_type(args, v, false)? } else { v }
             }
             Expr::Variable(n) if self.unchecked.iter().any(|u| u.0 == *n) => {
@@ -20060,6 +20234,9 @@ fn relation_or_system_formats(
     rel: u16,
     name: &str,
 ) -> Vec<(u8, Vec<fire_crab_ods::Descriptor>)> {
+    if let Some(t) = local::declared(name) {
+        return vec![(1, t.descs.clone())];
+    }
     let formats = fire_crab_ods::relation_formats(file, page_size, rel);
     if !formats.is_empty() {
         return formats;
@@ -21352,7 +21529,8 @@ fn steady_routine(file: &fire_crab_ods::Image, page_size: usize, callee: &Callee
         if called.routine.request.writes || !called.routine.request.subs.is_empty() || ANEW.iter().any(|w| up.contains(w)) {
             return None;
         }
-        for t in &called.reads {
+        // (a table of the body's own holds what the body put there)
+        for t in called.reads.iter().filter(|t| !local::is_local(t)) {
             let rel = resolve_relation(file, ps, t)?;
             if !reads.contains(&rel) {
                 reads.push(rel);
@@ -21516,10 +21694,14 @@ fn procedure_params(file: &fire_crab_ods::Image, page_size: usize, name: &str) -
 /// more than its bytes?
 fn odd_text(file: &fire_crab_ods::Image, page_size: usize, table: &str) -> bool {
     use fire_crab_ods::format::dtype::{TEXT, VARYING};
+    let odd = |d: &fire_crab_ods::Descriptor| matches!(d.dtype, TEXT | VARYING) && !matches!(d.sub_type, 0 | 2..=4);
+    if let Some(t) = local::declared(table) {
+        return t.descs.iter().any(odd);
+    }
     resolve_relation(file, page_size, table).is_none_or(|rel| {
         relation_or_system_formats(file, page_size, rel, table)
             .iter()
-            .any(|(_, descs)| descs.iter().any(|d| matches!(d.dtype, TEXT | VARYING) && !matches!(d.sub_type, 0 | 2..=4)))
+            .any(|(_, descs)| descs.iter().any(odd))
     })
 }
 
@@ -21538,6 +21720,7 @@ fn settled_value(file: &fire_crab_ods::Image, page_size: usize, blr: &[u8]) -> R
         body: Stmt::Assign(value, Target::Variable(0)),
         uses_generators: false,
         writes: false,
+        reaches: false,
         order: Vec::new(),
         subs: Vec::new(),
         calls: Vec::new(),
@@ -21715,7 +21898,7 @@ fn function_args(file: &fire_crab_ods::Image, page_size: usize, name: &str) -> R
 /// caller evaluates it in the current context (so a keyword default such as
 /// CURRENT_DATE would resolve too, though only literals are stored today).
 fn parse_default_expr(blr: &[u8]) -> Result<Expr, String> {
-    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr, i: 0, long_literals: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, recursing: false, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names: None, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Unnamed };
+    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr, i: 0, long_literals: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, recursing: false, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names: None, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Unnamed, locals: local::Locals::new() };
     if !p.version5()? {
         return Err("default value not blr_version5".into());
     }

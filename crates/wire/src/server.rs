@@ -22788,6 +22788,10 @@ fn db_triggers(db: &Database, event: i64) -> Option<Vec<TrigDef>> {
     // names resolved while the catalog is in reach - the same two things
     // [user_triggers] settles for a relation's
     for t in out.iter_mut() {
+        if block_needs_blr_core(&t.source) {
+            t.by_blr = Some(String::new());
+            continue;
+        }
         let (body, _) = trig_body_of(t)?;
         // no row fired this, so the table a DML trigger may not name has
         // no counterpart here: any relation is another one. And NO
@@ -23518,6 +23522,17 @@ fn fire_db_triggers(
     // being transactional).
     let own_tx = event == DB_TRIG_CONNECT || event == DB_TRIG_DISCONNECT;
     for d in &defs {
+        let mut raised = None;
+        if d.by_blr.is_some() {
+            in_db_trigger(database, own_tx, &mut |database| {
+                fire_db_trigger_compiled(database, d).map_err(|e| {
+                    raised = Some(e);
+                    PsqlStop::Unsupported
+                })
+            })
+            .or_else(|_| raised.take().map_or(Ok(()), Err))?;
+            continue;
+        }
         let (body, names) = trig_body_of(d)
             .ok_or_else(|| ExecErr::Text(format!("trigger {} is outside this server's PSQL surface", d.name)))?;
         let slots = d.slots.clone().map_err(ExecErr::Text)?;
@@ -23541,44 +23556,7 @@ fn fire_db_triggers(
             gen: Default::default(),
         };
         let mut steps = 0u32;
-        // an INTERNAL transaction fires nothing itself: the engine's
-        // `ON CONNECT` body runs in a transaction that does NOT fire
-        // `ON TRANSACTION START` (measured - the connect row lands
-        // before the user's first start row, with no start of its own)
-        let r = IN_DB_TRIGGER.with(|f| {
-            let was = f.get();
-            f.set(true);
-            let r = if own_tx {
-                // A TRANSACTION OF ITS OWN, AND IT IS COMMITTED HERE.
-                // There is no user transaction at an attach or a detach
-                // to carry the body's work, and work left under an id
-                // nothing commits is invisible to every later reader -
-                // which is exactly how this first behaved: the body ran,
-                // wrote its row, and the row was never there.
-                let mark = undo_window_push(database, WindowKind::Nested);
-                let r = exec_psql_stmt(&body, &mut frame, &mut steps, database, ctx);
-                undo_window_unwind(database, mark, r.is_err());
-                if r.is_ok() {
-                    // the body's OWN transaction: a commit that cannot
-                    // write is the body failing, not a silent loss
-                    match end_transaction(database, TxEnd::Commit) {
-                        Ok(()) => r,
-                        Err(e) => Err(PsqlStop::Failed(e)),
-                    }
-                } else {
-                    // the body already failed and ITS error is what the
-                    // caller is owed; the rollback's own write failing
-                    // cannot make that worse (nothing of the body's is
-                    // meant to survive either way)
-                    let _ = end_transaction(database, TxEnd::RollbackNoImage);
-                    r
-                }
-            } else {
-                exec_psql_stmt(&body, &mut frame, &mut steps, database, ctx)
-            };
-            f.set(was);
-            r
-        });
+        let r = in_db_trigger(database, own_tx, &mut |database| exec_psql_stmt(&body, &mut frame, &mut steps, database, ctx));
         match r {
             Ok(()) | Err(PsqlStop::Exit) => {}
             Err(PsqlStop::Raise(ex)) => {
@@ -23602,6 +23580,53 @@ fn fire_db_triggers(
         }
     }
     Ok(())
+}
+
+/// Run a database trigger's body: in the transaction it fires in, or in one
+/// of its own.
+fn in_db_trigger(
+    database: &mut Option<Database>,
+    own_tx: bool,
+    run: &mut dyn FnMut(&mut Option<Database>) -> Result<(), PsqlStop>,
+) -> Result<(), PsqlStop> {
+    // an INTERNAL transaction fires nothing itself: the engine's
+    // `ON CONNECT` body runs in a transaction that does NOT fire
+    // `ON TRANSACTION START` (measured - the connect row lands
+    // before the user's first start row, with no start of its own)
+    IN_DB_TRIGGER.with(|f| {
+        let was = f.get();
+        f.set(true);
+        let r = if own_tx {
+            // A TRANSACTION OF ITS OWN, AND IT IS COMMITTED HERE.
+            // There is no user transaction at an attach or a detach
+            // to carry the body's work, and work left under an id
+            // nothing commits is invisible to every later reader -
+            // which is exactly how this first behaved: the body ran,
+            // wrote its row, and the row was never there.
+            let mark = undo_window_push(database, WindowKind::Nested);
+            let r = run(database);
+            undo_window_unwind(database, mark, r.is_err());
+            if r.is_ok() {
+                // the body's OWN transaction: a commit that cannot
+                // write is the body failing, not a silent loss
+                match end_transaction(database, TxEnd::Commit) {
+                    Ok(()) => r,
+                    Err(e) => Err(PsqlStop::Failed(e)),
+                }
+            } else {
+                // the body already failed and ITS error is what the
+                // caller is owed; the rollback's own write failing
+                // cannot make that worse (nothing of the body's is
+                // meant to survive either way)
+                let _ = end_transaction(database, TxEnd::RollbackNoImage);
+                r
+            }
+        } else {
+            run(database)
+        };
+        f.set(was);
+        r
+    })
 }
 
 /// Is a DATABASE TRIGGER's own body running? Its statements must not
@@ -28205,6 +28230,9 @@ fn routine_unknown_domain(sql: &str, db: &Database) -> Option<(Vec<StatusItem>, 
         let rest = rest.trim_start();
         // (a nested routine is no variable)
         if rest.starts_with("PROCEDURE ") || rest.starts_with("FUNCTION ") {
+            continue;
+        }
+        if after_local_table(rest).is_some() {
             continue;
         }
         let rest = rest.strip_prefix("VARIABLE ").unwrap_or(rest);
@@ -34491,6 +34519,10 @@ fn expand_listless_inserts(text: &str, db: &Database) -> Option<String> {
         let name_at = into + "INTO".len();
         let name_at = name_at + (masked[name_at..].len() - masked[name_at..].trim_start().len());
         let Some((table, used)) = scan_canon_ref(&text[name_at..], 0, 1, false) else { continue };
+        // (the compiler knows the columns of a table the body declares)
+        if body_tables(text).iter().any(|t| t.0 == table) {
+            continue;
+        }
         let after = if branch { from } else { name_at + used };
         let rest = masked[after..].trim_start();
         if !(rest.starts_with("VALUES") || rest.starts_with("SELECT")) {
@@ -34719,6 +34751,44 @@ fn bare_var_in_dml(body: &str, vars: &[String], columns_of: &dyn Fn(&str) -> Vec
     false
 }
 
+/// `LOCAL TEMPORARY TABLE ..`, `TEMPORARY TABLE ..`: what may follow DECLARE
+/// and is no variable. The text after TABLE.
+fn after_local_table(rest: &str) -> Option<&str> {
+    let mut words = rest.split_whitespace().take(3);
+    let mut w = words.next()?;
+    if w.eq_ignore_ascii_case("LOCAL") {
+        w = words.next()?;
+    }
+    if !w.eq_ignore_ascii_case("TEMPORARY") {
+        return None;
+    }
+    let table = words.next()?;
+    let at = table.as_ptr() as usize - rest.as_ptr() as usize;
+    let after = &rest[at..];
+    (after.len() >= 5 && after.is_char_boundary(5) && after[..5].eq_ignore_ascii_case("TABLE")).then(|| &after[5..])
+}
+
+/// The tables a routine's text declares for itself, in whichever of its
+/// bodies, with their columns' names.
+fn body_tables(sql: &str) -> Vec<(String, Vec<String>)> {
+    let up = mask_literals(&sql.to_ascii_uppercase());
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(d) = find_word(&up, "DECLARE", from) {
+        from = d + "DECLARE".len();
+        let Some(rest) = after_local_table(&up[from..]) else { continue };
+        let at = rest.as_ptr() as usize - up.as_ptr() as usize;
+        let at = at + (up[at..].len() - up[at..].trim_start().len());
+        let Some((name, used)) = scan_canon_ref(&sql[at..], 0, 1, false) else { continue };
+        let Some(open) = up[at + used..].find('(').map(|o| at + used + o) else { continue };
+        let Some(close) = matching_paren(up.as_bytes(), open) else { continue };
+        let columns = split_set_list(&sql[open + 1..close]).iter().filter_map(|c| Some(scan_canon_ref(c.trim(), 0, 1, false)?.0)).collect();
+        out.push((name, columns));
+        from = close;
+    }
+    out
+}
+
 /// The names a PSQL body DECLAREs between AS and its BEGIN.
 fn declared_names(head: &str) -> Vec<String> {
     let up = mask_literals(&head.to_ascii_uppercase());
@@ -34726,6 +34796,9 @@ fn declared_names(head: &str) -> Vec<String> {
     let mut from = 0;
     while let Some(d) = find_word(&up, "DECLARE", from) {
         from = d + "DECLARE".len();
+        if after_local_table(&head[from..]).is_some() {
+            continue;
+        }
         let mut words = head[from..].split_whitespace();
         let mut w = words.next().unwrap_or("");
         if w.eq_ignore_ascii_case("VARIABLE") {
@@ -38955,10 +39028,14 @@ fn routine_names_ok(sql: &str, db: &Option<Database>, blr: &[u8], own: &str, par
             nested.extend(declared_outputs(&sql[from..]));
         }
     }
+    let own_tables = body_tables(&sql[as_kw..]);
     // a relation's columns - or a selectable procedure's outputs, which
     // a `SELECT R FROM PY(:I)` reads by name as columns too
     let columns_of = |w: &str| -> Vec<String> {
         let Some(n) = canon_ident(w) else { return Vec::new() };
+        if own_tables.iter().any(|t| t.0 == n) {
+            return own_tables.iter().filter(|t| t.0 == n).flat_map(|t| t.1.iter().cloned()).collect();
+        }
         if let Some((_, outputs)) = nested.iter().find(|p| p.0 == n) {
             return outputs.iter().map(|c| c.0.clone()).collect();
         }
@@ -45646,6 +45723,18 @@ fn arm_interrupts(s: &TcpStream, dec: &Option<Rc4>, db: Option<&Database>) {
         false => CURRENT_USER_NAME.with(|u| u.borrow().clone()),
     });
     fire_crab_exe::set_error_identity(exe_identity);
+    fire_crab_exe::set_context_functions(exe_context_function);
+}
+
+/// RDB$GET_CONTEXT and RDB$SET_CONTEXT for a body only the executor runs: the
+/// server's own, over values.
+fn exe_context_function(set: bool, args: &[Value]) -> Result<Value, String> {
+    let (f, wanted) = if set { (SysFn::SetContext, 3) } else { (SysFn::GetContext, 2) };
+    if args.len() != wanted {
+        return Err("a context function with other arguments - unconverted".into());
+    }
+    let args = args.iter().map(|v| if matches!(v, Value::Null) { Expr::Null } else { Expr::Str(v.render()) }).collect();
+    Expr::Func(f, args).eval(&[]).map_err(|_| "a context function that raises - unconverted".to_string())
 }
 
 /// What [fire_crab_exe::timed_out] asks on every row and loop iteration:
@@ -69503,6 +69592,10 @@ fn grammar_word_verdict(sql: &str) -> Option<EvalErr> {
         return Some(EvalErr::TokenUnknown { line, col, token: first.to_string() });
     }
     let up = mask_literals(&sql.to_ascii_uppercase());
+    if let Some(at) = crypt_hash_ends(&up) {
+        let (line, col) = text_line_col(sql, &sql[at..at + 1])?;
+        return Some(EvalErr::TokenUnknown { line, col, token: sql[at..at + 1].to_string() });
+    }
     let w = find_word_depth0(&up, "WHERE", 0)?;
     let after = w + "WHERE".len();
     let next_at = after + (up[after..].len() - up[after..].trim_start().len());
@@ -69513,6 +69606,28 @@ fn grammar_word_verdict(sql: &str) -> Option<EvalErr> {
     if matches!(next, "ORDER" | "GROUP" | "HAVING" | "UNION" | "PLAN" | "ROWS" | "FETCH" | "OFFSET" | "WINDOW" | "WHERE") {
         let (line, col) = text_line_col(sql, &sql[next_at..next_end])?;
         return Some(EvalErr::TokenUnknown { line, col, token: sql[next_at..next_end].to_string() });
+    }
+    None
+}
+
+/// `CRYPT_HASH(<value>)` without its USING: where the grammar waits for the
+/// word, the parenthesis or the comma (measured on 2182).
+fn crypt_hash_ends(up: &str) -> Option<usize> {
+    let mut from = 0;
+    while let Some(k) = find_word(up, "CRYPT_HASH", from) {
+        from = k + "CRYPT_HASH".len();
+        let open = from + (up[from..].len() - up[from..].trim_start().len());
+        if !up[open..].starts_with('(') {
+            continue;
+        }
+        let mut depth = 0;
+        let end = up[open..].bytes().position(|c| {
+            depth += (c == b'(') as i32 - (c == b')') as i32;
+            depth == 0 || depth == 1 && c == b','
+        })?;
+        if find_word_depth0(&up[open + 1..open + end], "USING", 0).is_none() {
+            return Some(open + end);
+        }
     }
     None
 }
@@ -154823,13 +154938,13 @@ fn proc_blr_run(db: &Database, name: &str, req: fire_crab_exe::Request, args: &[
             // EVERY class surfaced here must be in
             // fire_crab_exe::is_runtime_error, or a WHEN ANY handler
             // in the body will not catch it
-            let Some(typed) = exe_runtime(&e) else {
+            let Some(typed) = exe_known(db, &req, &e) else {
                 if trace_on() {
                     eprintln!("[srv] exe_proc declined {}: {}", name, e);
                 }
                 return BlrProcOutcome::Outside;
             };
-            debug_assert!(fire_crab_exe::is_runtime_error(&e) || e == fire_crab_exe::TIMED_OUT);
+            debug_assert!(req.runs_only_here() || fire_crab_exe::is_runtime_error(&e) || e == fire_crab_exe::TIMED_OUT);
             return BlrProcOutcome::Runtime(positions.place(typed, at, &format!("At procedure {}", quoted_qualified_pkg(name))));
         }
     };
@@ -154867,6 +154982,30 @@ fn exe_runtime(e: &str) -> Option<EvalErr> {
             EvalErr::StringTruncation { expected: expected.parse().ok()?, actual: actual.parse().ok()? }
         }
     })
+}
+
+/// What `req`, which writes to no table of the database, raised: a body
+/// nothing else runs ([fire_crab_exe::Request::runs_only_here]) - one with
+/// nested routines, or with tables of its own, whose keys and NOT NULLs are
+/// checked as any table's - raises its user exceptions here, too.
+fn exe_known(db: &Database, req: &fire_crab_exe::Request, e: &str) -> Option<EvalErr> {
+    if !req.runs_only_here() {
+        return exe_runtime(e);
+    }
+    match fire_crab_exe::user_exception(e).filter(|(_, m)| *m != Some(fire_crab_exe::MESSAGE_NOT_FORMED)) {
+        Some((name, own)) => exception_identity(db, name).map(|(number, message)| EvalErr::UserException {
+            number,
+            name: quoted_qualified(name),
+            message: own.map_or(message, str::to_string),
+        }),
+        None => exe_runtime_write(e).or_else(|| exe_conversion(e)),
+    }
+}
+
+/// A string that does not convert, as the executor says it.
+fn exe_conversion(e: &str) -> Option<EvalErr> {
+    let text = e.strip_prefix("conversion error from string \"")?.strip_suffix('"')?;
+    Some(EvalErr::ConversionError(Some(text.to_string())))
 }
 
 /// [exe_runtime] and the errors a WRITE raises. Only a body nothing else
@@ -155168,7 +155307,8 @@ fn try_blr_writing(
                     name: quoted_qualified(name),
                     message: own.map_or(message, str::to_string),
                 }),
-                None if direct || req.runs_only_here() => exe_runtime_write(&e),
+                None if req.runs_only_here() => exe_runtime_write(&e).or_else(|| exe_conversion(&e)),
+                None if direct => exe_runtime_write(&e),
                 None => exe_runtime(&e),
             };
             let typed = known.or_else(|| e
@@ -155406,6 +155546,10 @@ fn try_function_blr_at(database: &Option<Database>, name: &str, args: &[Value], 
             // the executor's runtime classes surface with the engine's own
             // vectors; a conversion error carries the offending string
             // between quotes; anything else falls back conservatively
+            // (a body nothing else runs: whatever it raises is raised here)
+            if let Some(known) = req.runs_only_here().then(|| exe_known(db, req, &e)).flatten() {
+                return placed(known, at);
+            }
             return match e.as_str() {
                 "integer divide by zero" => placed(EvalErr::DivideByZero, at),
                 "integer overflow" => placed(EvalErr::IntegerOverflow, at),
@@ -158833,8 +158977,12 @@ fn block_needs_blr_core(source: &str) -> bool {
     at = 0;
     while let Some(d) = find_word(&masked, "DECLARE", at) {
         at = d + "DECLARE".len();
-        if matches!(masked[at..].split_whitespace().next(), Some("PROCEDURE" | "FUNCTION")) {
-            return true;
+        // (and a table of the body's own)
+        let mut words = masked[at..].split_whitespace().skip_while(|w| *w == "LOCAL");
+        match words.next() {
+            Some("PROCEDURE" | "FUNCTION") => return true,
+            Some("TEMPORARY") if words.next() == Some("TABLE") => return true,
+            _ => {}
         }
     }
     false
@@ -158860,13 +159008,59 @@ fn blobs_of_outputs(name: &str, row: &mut [Value], outs: &[ProcParam]) -> Result
     Ok(())
 }
 
+/// The body of a database trigger the interpreter has no form of - nested
+/// routines, tables of its own - compiled as a block's, which has no row
+/// either; its places are the trigger's.
+fn db_trigger_compiled(db: &Option<Database>, d: &TrigDef) -> Option<(Vec<u8>, DebugMap)> {
+    let at = db.as_ref()?;
+    let synth = format!("CREATE PROCEDURE FC$BLOCK {}", d.source);
+    let synth = expand_listless_inserts(&synth, at).unwrap_or(synth);
+    let funcs = plain_function_arities(db);
+    fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, &synth));
+    let c = fire_crab_dsql::compile_procedure_full_with_funcs(&synth, &funcs);
+    let compiled = c.as_ref().map(|c| block_body(db, &synth, &funcs, c));
+    fire_crab_dsql::set_catalog(Vec::new());
+    let (blr, mut places) = compiled?;
+    let own = trigger_debug_map(at, &d.name);
+    if own.own.len() == places.own.len() {
+        for (p, o) in places.own.iter_mut().zip(&own.own) {
+            (p.0, p.1) = (o.0, o.1);
+        }
+    }
+    Some((blr, places))
+}
+
+/// ...and run, in the transaction it fires in.
+fn fire_db_trigger_compiled(database: &mut Option<Database>, d: &TrigDef) -> Result<(), ExecErr> {
+    let Some(blr) = db_trigger_compiled(database, d) else {
+        return Err(ExecErr::Text(format!("trigger {} is outside this server's PSQL surface", d.name)));
+    };
+    let meta = ProcMeta { ins: Vec::new(), outs: Vec::new(), source: d.source.clone(), body_at: None, prc_type: None, is_function: false };
+    let frame = format!("At trigger {}", quoted_qualified(&d.name));
+    run_block_blr_as(database, &blr, &meta, &[], &frame).map(|_| ()).map_err(|e| match e.status {
+        Some(status) => ExecErr::Eval(status),
+        None => ExecErr::Text(e.text),
+    })
+}
+
 /// A block through the BLR executor, its compiled body in hand
 /// ([block_needs_blr]).
 fn run_block_blr(
     database: &mut Option<Database>,
+    blr: &(Vec<u8>, DebugMap),
+    meta: &ProcMeta,
+    args: &[Value],
+) -> Result<(Vec<Value>, Vec<Vec<Value>>), ProcErr> {
+    run_block_blr_as(database, blr, meta, args, "At block")
+}
+
+/// ...its errors placed in `frame`.
+fn run_block_blr_as(
+    database: &mut Option<Database>,
     (blr, positions): &(Vec<u8>, DebugMap),
     meta: &ProcMeta,
     args: &[Value],
+    frame: &str,
 ) -> Result<(Vec<Value>, Vec<Vec<Value>>), ProcErr> {
     let bound = bind_proc_args(ANONYMOUS_BLOCK, meta, args, args.len())?;
     let outside = |why: &str| ProcErr::from(format!("a block for the BLR executor: {}", why));
@@ -158894,8 +159088,8 @@ fn run_block_blr(
                         BlrProcOutcome::Rows(Vec::new(), Vec::new())
                     }
                     Ok(sends) => blr_outcome(&req, sends, &meta.outs),
-                    Err((e, at)) => match exe_runtime(&e) {
-                        Some(e) => BlrProcOutcome::Runtime(positions.place(e, at, "At block")),
+                    Err((e, at)) => match exe_known(db, &req, &e) {
+                        Some(e) => BlrProcOutcome::Runtime(positions.place(e, at, frame)),
                         None => {
                             if std::env::var("FC_SRV_TRACE").is_ok() {
                                 eprintln!("[srv] exe_read declined a block: {e}");
@@ -158908,7 +159102,7 @@ fn run_block_blr(
             _ => BlrProcOutcome::Outside,
         },
         _ => {
-            let frame = if meta.source.is_empty() { "" } else { "At block" };
+            let frame = if meta.source.is_empty() { "" } else { frame };
             try_blr_writing(database, "a block", blr, &bound, positions, frame, &meta.outs, false, !meta.outs.is_empty())
         }
     };

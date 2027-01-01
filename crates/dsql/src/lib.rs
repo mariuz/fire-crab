@@ -440,6 +440,9 @@ mod blr {
     /// string relation2 would carry OR a counted empty, ctx (probed;
     /// layout from the engine's RelationSourceNode::genBlr)
     pub const RELATION3: u8 = 0x94;
+    pub const DCL_LOCAL_TABLE: u8 = 218;
+    pub const LOCAL_TABLE_ID: u8 = 220;
+    pub const OUTER_MAP: u8 = 221;
     pub const EQL: u8 = 0x2F;
     pub const NEQ: u8 = 0x30;
     pub const GTR: u8 = 0x31;
@@ -8039,9 +8042,7 @@ fn emit_val_node(out: &mut Vec<u8>, v: &Val) {
         // ...and its transaction
         Val::Field(ctx, name) if name == "RDB$RECORD_VERSION" => out.extend_from_slice(&[blr::RECORD_VERSION2, *ctx]),
         Val::Field(ctx, name) => {
-            out.push(blr::FIELD);
-            out.push(*ctx);
-            out.put_name(&name);
+            emit_field(out, *ctx, &name);
         }
         // measured (SHOW_LANGS): blr_index, the field, a one-byte count,
         // then the subscripts
@@ -8211,6 +8212,11 @@ fn emit_val_node(out: &mut Vec<u8>, v: &Val) {
             emit_val(out, &Val::Int(6));
         }
         Val::ColumnDefault(rel, col, update) => {
+            // (of a declared table the engine names no schema, and what it
+            // gives then is not known)
+            if is_local_table(rel) {
+                LOCAL_LOST.with(|l| l.set(true));
+            }
             out.extend_from_slice(if *update { &[0xE8, 0] } else { &[0xD4] });
             for n in [rel, col] {
                 out.put_name(&n);
@@ -8738,6 +8744,9 @@ fn emit_derived_inner_stream(
     // the alias slot always present, and the qualified alias text names
     // SYSTEM (measured: `"Q" "SYSTEM"."RDB$DATABASE"`)
     let system = is_system_relation(name);
+    if emit_local_table(out, name, ctx) {
+        return;
+    }
     match outer {
         // alias-less with an alias inside: the inner alias alone, quoted
         // (measured on a view: `(SELECT A FROM T TT)` is relation2 T `"TT"`)
@@ -9031,7 +9040,9 @@ fn emit_stream(out: &mut Vec<u8>, st: &Stream, ctx: u8) {
             for (table, bctx, wher, cols, bfirst, bskip, bproj) in &u.branches {
                 out.push(blr::RSE);
                 out.push(1);
+                let local = emit_local_table(out, table, *bctx);
                 match &trees::under_names(st.alias.as_deref()) {
+                    _ if local => {}
                     None => {
                         out.push(0x4A); // blr_relation
                         out.put_name(&table);
@@ -9047,7 +9058,9 @@ fn emit_stream(out: &mut Vec<u8>, st: &Stream, ctx: u8) {
                         out.put_name(&text);
                     }
                 }
-                out.push(*bctx);
+                if !local {
+                    out.push(*bctx);
+                }
                 if let Some(v) = bfirst {
                     out.push(blr::FIRST);
                     emit_val(out, v);
@@ -9166,6 +9179,9 @@ fn emit_stream(out: &mut Vec<u8>, st: &Stream, ctx: u8) {
         out.push(blr::END);
         return;
     }
+    if emit_local_table(out, &st.name, ctx) {
+        return;
+    }
     if let Some(cn) = &st.cur {
         // inside a CURSOR's rse every stream carries the cursor's
         // concatenated alias - the cursor name paired with the
@@ -9216,6 +9232,364 @@ fn emit_stream(out: &mut Vec<u8>, st: &Stream, ctx: u8) {
         }
     }
     out.push(ctx);
+}
+
+/// A table the routine being compiled declares ([LocalScope]), or one of the
+/// routine around it.
+struct LocalTable {
+    name: String,
+    number: u16,
+    columns: std::rc::Rc<Vec<String>>,
+    /// its columns and indexes, as `blr_dcl_local_table` has them
+    decl: Vec<u8>,
+}
+
+/// What a routine's body declares with `DECLARE [LOCAL] TEMPORARY TABLE`.
+#[derive(Default)]
+struct LocalScope {
+    tables: Vec<LocalTable>,
+    /// a table of the routine around, by its number there and the number it
+    /// has here
+    outer: Vec<(u16, u16)>,
+    /// the contexts of declared tables met, each with its table's columns
+    contexts: std::collections::HashMap<u8, std::rc::Rc<Vec<String>>>,
+    /// the catalog as it was before them
+    catalog: Option<(CatalogTables, CollatedColumns)>,
+}
+
+type CatalogTables = Vec<(String, Vec<(String, Option<TypeSpec>)>)>;
+type CollatedColumns = Vec<(String, String, TypeSpec)>;
+
+thread_local! {
+    /// The bodies being compiled, the innermost last.
+    static LOCAL_SCOPES: std::cell::RefCell<Vec<LocalScope>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// a declared table was named where its number is not known
+    static LOCAL_LOST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Compile a body in a [LocalScope] of its own.
+fn with_local_tables<T>(sub: bool, body: impl FnOnce() -> Option<T>) -> Option<T> {
+    let around = match sub {
+        true => Vec::new(),
+        false => {
+            LOCAL_LOST.with(|l| l.set(false));
+            LOCAL_SCOPES.with(|s| std::mem::take(&mut *s.borrow_mut()))
+        }
+    };
+    LOCAL_SCOPES.with(|s| s.borrow_mut().push(LocalScope::default()));
+    let out = body();
+    let scope = LOCAL_SCOPES.with(|s| s.borrow_mut().pop());
+    if let Some((tables, collated)) = scope.and_then(|s| s.catalog) {
+        CATALOG.with(|c| *c.borrow_mut() = tables);
+        COLLATED_COLUMNS.with(|c| *c.borrow_mut() = collated);
+    }
+    if !sub {
+        LOCAL_SCOPES.with(|s| *s.borrow_mut() = around);
+    }
+    out.filter(|_| !LOCAL_LOST.with(|l| l.get()))
+}
+
+/// Does the name mean a table the routine, or the one around it, declares?
+fn is_local_table(name: &str) -> bool {
+    LOCAL_SCOPES.with(|s| s.borrow().iter().any(|s| s.tables.iter().any(|t| t.name == name)))
+}
+
+/// `LocalTableSourceNode::genBlr`: the number, an alias that is never there,
+/// the context. False: the name is no declared table's.
+fn emit_local_table(out: &mut Vec<u8>, name: &str, ctx: u8) -> bool {
+    let number = LOCAL_SCOPES.with(|s| {
+        let mut s = s.borrow_mut();
+        let (own, around) = s.split_last_mut()?;
+        own.contexts.remove(&ctx);
+        if let Some(t) = own.tables.iter().find(|t| t.name == name) {
+            own.contexts.insert(ctx, t.columns.clone());
+            return Some(Some(t.number));
+        }
+        let t = around.iter().rev().find_map(|s| s.tables.iter().find(|t| t.name == name))?;
+        own.contexts.insert(ctx, t.columns.clone());
+        Some(own.outer.iter().find(|m| m.0 == t.number).map(|m| m.1))
+    });
+    let Some(number) = number else { return false };
+    if number.is_none() {
+        LOCAL_LOST.with(|l| l.set(true));
+    }
+    out.push(blr::LOCAL_TABLE_ID);
+    out.extend_from_slice(&number.unwrap_or(0).to_le_bytes());
+    out.push(0);
+    out.push(ctx);
+    true
+}
+
+/// A column: `blr_field` and its name, or, of a declared table, `blr_fid` and
+/// its number.
+fn emit_field(out: &mut Vec<u8>, ctx: u8, name: &str) {
+    let at = LOCAL_SCOPES.with(|s| {
+        let s = s.borrow();
+        let columns = s.last()?.contexts.get(&ctx)?;
+        Some(columns.iter().position(|c| c == name))
+    });
+    let Some(at) = at else {
+        out.push(blr::FIELD);
+        out.push(ctx);
+        out.put_name(&name);
+        return;
+    };
+    if at.is_none() {
+        LOCAL_LOST.with(|l| l.set(true));
+    }
+    out.push(blr::FID);
+    out.push(ctx);
+    out.extend_from_slice(&(at.unwrap_or(0) as u16).to_le_bytes());
+}
+
+/// `new` is the context of the record a modify of `org` writes.
+fn modified_local(org: u8, new: u8) {
+    LOCAL_SCOPES.with(|s| {
+        if let Some(own) = s.borrow_mut().last_mut() {
+            match own.contexts.get(&org).cloned() {
+                Some(c) => own.contexts.insert(new, c),
+                None => own.contexts.remove(&new),
+            };
+        }
+    });
+}
+
+/// `putOuterMaps` of a nested body: the tables of the routine around it that
+/// it names.
+fn emit_outer_tables(out: &mut Vec<u8>) {
+    LOCAL_SCOPES.with(|s| {
+        let s = s.borrow();
+        let Some(own) = s.last().filter(|s| !s.outer.is_empty()) else { return };
+        out.push(blr::OUTER_MAP);
+        for (outer, inner) in &own.outer {
+            out.push(3);
+            out.extend_from_slice(&outer.to_le_bytes());
+            out.extend_from_slice(&inner.to_le_bytes());
+        }
+        out.push(blr::END);
+    });
+}
+
+/// Does the name at `i` stand where a statement names a table?
+fn names_a_table(t: &[Tok], i: usize) -> bool {
+    let word = |k: usize| match t.get(k) {
+        Some(Tok::Ident(w)) => w.as_str(),
+        _ => "",
+    };
+    let Some(before) = i.checked_sub(1) else { return false };
+    match word(before) {
+        "FROM" | "JOIN" | "UPDATE" | "USING" => return true,
+        "INTO" => return before > 0 && matches!(word(before - 1), "INSERT" | "MERGE"),
+        _ => {}
+    }
+    if !matches!(t.get(before), Some(Tok::Comma)) {
+        return false;
+    }
+    // a list of tables: back over it to its FROM
+    let (mut k, mut depth) = (before, 0i32);
+    while k > 0 {
+        k -= 1;
+        match t.get(k) {
+            Some(Tok::RParen) => depth += 1,
+            Some(Tok::LParen) => depth -= 1,
+            Some(Tok::Semi) => return false,
+            Some(Tok::Ident(w)) if depth == 0 => match w.as_str() {
+                "FROM" => return true,
+                "SELECT" | "WHERE" | "SET" | "INTO" | "VALUES" | "BY" | "RETURNING" | "HAVING" => return false,
+                _ => {}
+            },
+            _ => {}
+        }
+        if depth < 0 {
+            return false;
+        }
+    }
+    false
+}
+
+/// Number the tables of the routine around that the body from `p.i` on names,
+/// in the order it names them: after its own.
+fn number_outer_tables(p: &P) {
+    LOCAL_SCOPES.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some((own, around)) = s.split_last_mut() else { return };
+        if around.iter().all(|s| s.tables.is_empty()) {
+            return;
+        }
+        // (its own are declared behind this point)
+        let (mut mine, mut end, mut depth) = (Vec::new(), p.i, 0i32);
+        while let Some(tok) = p.t.get(end) {
+            match tok {
+                Tok::Ident(w) if w == "BEGIN" || w == "CASE" => depth += 1,
+                Tok::Ident(w) if w == "END" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                Tok::Ident(w) if w == "TEMPORARY" && depth == 0 => {
+                    if let Some(Tok::Ident(n)) = p.t.get(end + 2) {
+                        mine.push(n.clone());
+                    }
+                }
+                _ => {}
+            }
+            end += 1;
+        }
+        for i in p.i..end {
+            if let Some(Tok::Ident(w)) = p.t.get(i) {
+                match w.as_str() {
+                    w if names_a_table(p.t, i) && !mine.iter().any(|t| t == w) => {
+                        let found = around.iter().rev().find_map(|s| s.tables.iter().find(|t| t.name == w));
+                        if let Some(t) = found.filter(|t| own.outer.iter().all(|m| m.0 != t.number)) {
+                            let inner = (mine.len() + own.outer.len()) as u16;
+                            own.outer.push((t.number, inner));
+                            // (a second one ends the engine: its server went
+                            // down at every CREATE PROCEDURE with two,
+                            // measured on 2182)
+                            if own.outer.len() > 1 {
+                                LOCAL_LOST.with(|l| l.set(true));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+}
+
+impl P<'_> {
+    /// At `[LOCAL] TEMPORARY TABLE` of a declaration?
+    fn local_table_ahead(&self) -> bool {
+        let word = |k: usize, w: &str| matches!(self.t.get(self.i + k), Some(Tok::Ident(x)) if x == w);
+        let k = word(0, "LOCAL") as usize;
+        word(k, "TEMPORARY") && word(k + 1, "TABLE")
+    }
+
+    /// `[LOCAL] TEMPORARY TABLE <name> (<columns>) [<index> ..];` -
+    /// `DeclareLocalTableNode`. What it has of the routine is its number.
+    fn local_table(&mut self) -> Option<u16> {
+        let _ = self.kw("LOCAL");
+        if !(self.kw("TEMPORARY") && self.kw("TABLE")) {
+            return None;
+        }
+        let ident = |p: &mut Self| -> Option<String> {
+            let Some(Tok::Ident(w)) = p.t.get(p.i) else { return None };
+            p.i += 1;
+            Some(w.clone()).filter(|w| !is_keyword(w))
+        };
+        let tok = |p: &mut Self, t: fn(&Tok) -> bool| {
+            let is = p.t.get(p.i).is_some_and(t);
+            p.i += is as usize;
+            is
+        };
+        let (open, close, comma): (fn(&Tok) -> bool, fn(&Tok) -> bool, fn(&Tok) -> bool) =
+            (|t| matches!(t, Tok::LParen), |t| matches!(t, Tok::RParen), |t| matches!(t, Tok::Comma));
+        let name = ident(self)?;
+        let taken = self.local_vars.contains(&name)
+            || self.in_params.contains(&name)
+            || self.cursor_decls.iter().any(|c| c.name == name)
+            || is_local_table(&name);
+        if taken || !tok(self, open) {
+            return None;
+        }
+        let mut columns: Vec<(String, Dsc, DeclType)> = Vec::new();
+        loop {
+            let column = ident(self)?;
+            if columns.iter().any(|c| c.0 == column) {
+                return None;
+            }
+            let (dsc, written) = self.decl_type()?;
+            columns.push((column, dsc, written));
+            if !tok(self, comma) {
+                break;
+            }
+        }
+        if !tok(self, close) {
+            return None;
+        }
+        // blr_dcl_local_table_ltt, _format, _field_names
+        let count = u16::try_from(columns.len()).ok()?.to_le_bytes();
+        let mut decl = vec![2, 1];
+        decl.extend_from_slice(&count);
+        for (_, d, t) in &columns {
+            emit_decl(&mut decl, *d, t);
+        }
+        decl.push(3);
+        decl.extend_from_slice(&count);
+        for (n, ..) in &columns {
+            decl.put_name(n);
+        }
+        let mut indexes: Vec<String> = Vec::new();
+        while !matches!(self.t.get(self.i), Some(Tok::Semi)) {
+            let unique = self.kw("UNIQUE");
+            let descending = self.kw("DESC") || self.kw("DESCENDING");
+            if !descending {
+                let _ = self.kw("ASC") || self.kw("ASCENDING");
+            }
+            if !self.kw("INDEX") {
+                return None;
+            }
+            let index = ident(self)?;
+            if indexes.contains(&index) || !tok(self, open) {
+                return None;
+            }
+            let mut of: Vec<u16> = Vec::new();
+            loop {
+                let column = ident(self)?;
+                let at = columns.iter().position(|c| c.0 == column)?;
+                if matches!(columns[at].1, Dsc::Blob { .. }) || of.contains(&(at as u16)) {
+                    return None;
+                }
+                of.push(at as u16);
+                if !tok(self, comma) {
+                    break;
+                }
+            }
+            if !tok(self, close) || of.len() > 16 {
+                return None;
+            }
+            decl.push(4);
+            decl.put_name(&index);
+            decl.push(unique as u8 | (descending as u8) << 1);
+            decl.push(of.len() as u8);
+            of.iter().for_each(|f| decl.extend_from_slice(&f.to_le_bytes()));
+            indexes.push(index);
+        }
+        self.i += 1;
+        decl.push(blr::END);
+        // (its columns are known as a table's are: a collated one apart)
+        let collated = |d: &Dsc| matches!(d, Dsc::TextCs(_, cs) | Dsc::VaryingCs(_, cs) if cs >> 8 != 0);
+        let (tables, apart): (CatalogTables, CollatedColumns) =
+            (CATALOG.with(|c| c.borrow().clone()), COLLATED_COLUMNS.with(|c| c.borrow().clone()));
+        let typed = columns.iter().map(|(n, d, _)| (n.clone(), spec_of(*d).filter(|_| !collated(d)))).collect();
+        CATALOG.with(|c| c.borrow_mut().insert(0, (name.clone(), typed)));
+        COLLATED_COLUMNS.with(|c| {
+            let mut c = c.borrow_mut();
+            c.retain(|x| x.0 != name);
+            c.extend(columns.iter().filter(|x| collated(&x.1)).filter_map(|(n, d, _)| Some((name.clone(), n.clone(), spec_of(*d)?))));
+        });
+        LOCAL_SCOPES.with(|s| {
+            let mut s = s.borrow_mut();
+            let own = s.last_mut()?;
+            let number = own.tables.len() as u16;
+            own.catalog.get_or_insert((tables, apart));
+            let columns = std::rc::Rc::new(columns.into_iter().map(|c| c.0).collect());
+            own.tables.push(LocalTable { name, number, columns, decl });
+            Some(number).filter(|n| *n < 1024)
+        })
+    }
+}
+
+fn emit_local_decl(out: &mut Vec<u8>, number: u16) {
+    out.push(blr::DCL_LOCAL_TABLE);
+    out.extend_from_slice(&number.to_le_bytes());
+    LOCAL_SCOPES.with(|s| {
+        if let Some(t) = s.borrow().last().and_then(|s| s.tables.get(number as usize)) {
+            out.extend_from_slice(&t.decl);
+        }
+    });
 }
 
 /// The schema a relation lives in: the engine's own tables (RDB$, MON$,
@@ -12514,18 +12888,20 @@ fn emit_cursor_decl(out: &mut Vec<u8>, d: &CursorDecl) {
         out.push(blr::JOIN);
         out.push(2);
     }
-    if d.sub || is_system_relation(&d.table) {
-        emit_relation3(out, &d.table);
-    } else {
-        out.push(blr::RELATION2);
-        out.put_name(&d.table);
+    if !emit_local_table(out, &d.table, d.ctx) {
+        if d.sub || is_system_relation(&d.table) {
+            emit_relation3(out, &d.table);
+        } else {
+            out.push(blr::RELATION2);
+            out.put_name(&d.table);
+        }
+        let alias = match &d.alias {
+            Some(a) => format!("\"{}\" \"{}\"", d.name, a),
+            None => format!("\"{}\" \"{}\".\"{}\"", d.name, relation_schema(&d.table), d.table),
+        };
+        out.put_name(&alias);
+        out.push(d.ctx);
     }
-    let alias = match &d.alias {
-        Some(a) => format!("\"{}\" \"{}\"", d.name, a),
-        None => format!("\"{}\" \"{}\".\"{}\"", d.name, relation_schema(&d.table), d.table),
-    };
-    out.put_name(&alias);
-    out.push(d.ctx);
     for (jt, st, jctx, on) in &d.joins {
         emit_stream(out, st, *jctx);
         if *jt == JOIN_CROSS {
@@ -12947,6 +13323,10 @@ impl P<'_> {
 }
 
 fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
+    with_local_tables(sub, || body_compile_in(p, func, sub))
+}
+
+fn body_compile_in(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
     // optional INPUT parameters: message 0, one dsc + null-flag short
     // per parameter, NO EOF slot
     let mut inputs: Vec<(String, Dsc)> = Vec::new();
@@ -13109,6 +13489,10 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
         Var(usize),
         Cur(usize),
         Sub(usize),
+        Table(u16),
+    }
+    if sub {
+        number_outer_tables(p);
     }
     let mut decl_seq: Vec<DeclItem> = Vec::new();
     // each declaration's DECLARE, for the source map
@@ -13123,6 +13507,10 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
         }
         if p.kw("FUNCTION") {
             decl_seq.push(DeclItem::Sub(p.sub_decl(true)?));
+            continue;
+        }
+        if p.local_table_ahead() {
+            decl_seq.push(DeclItem::Table(p.local_table()?));
             continue;
         }
         let _ = p.kw("VARIABLE");
@@ -13298,6 +13686,10 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
                 dbg_sub(&p.sub_debug[*si]);
                 out.extend_from_slice(&p.sub_decls[*si]);
             }
+            DeclItem::Table(n) => {
+                dbg_src(&out, *tok);
+                emit_local_decl(&mut out, *n);
+            }
         }
     }
     let var_toks = decl_seq.iter().zip(&decl_toks).filter(|(d, _)| matches!(d, DeclItem::Var(_)));
@@ -13317,6 +13709,7 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
         out.extend_from_slice(&((var_base + li) as u16).to_le_bytes());
     }
     emit_hidden(&mut out, &p);
+    emit_outer_tables(&mut out);
     // a SUBROUTINE goes without the stall when it has no outputs;
     // top-level bodies always carry it (probed)
     if !sub || n > 0 {
@@ -14253,22 +14646,24 @@ fn emit_for_rse(out: &mut Vec<u8>, f: &ForSel) {
         // AS CURSOR: the name rides the relation2 alias
         // exactly like a DECLAREd cursor's - relation3 with
         // the same alias string inside a subroutine (probed)
-        if f.stream.sub || is_system_relation(&f.stream.name) {
-            emit_relation3(out, &f.stream.name);
-        } else {
-            out.push(blr::RELATION2);
-            out.put_name(&f.stream.name);
-        }
-        // with a table alias the cursor name pairs with IT -
-        // the DECLARE CURSOR law (probed)
-        let alias = match &f.stream.alias {
-            Some(a) => format!("\"{}\" \"{}\"", cn, a),
-            None => {
-                format!("\"{}\" \"{}\".\"{}\"", cn, relation_schema(&f.stream.name), f.stream.name)
+        if !emit_local_table(out, &f.stream.name, f.ctx) {
+            if f.stream.sub || is_system_relation(&f.stream.name) {
+                emit_relation3(out, &f.stream.name);
+            } else {
+                out.push(blr::RELATION2);
+                out.put_name(&f.stream.name);
             }
-        };
-        out.put_name(&alias);
-        out.push(f.ctx);
+            // with a table alias the cursor name pairs with IT -
+            // the DECLARE CURSOR law (probed)
+            let alias = match &f.stream.alias {
+                Some(a) => format!("\"{}\" \"{}\"", cn, a),
+                None => {
+                    format!("\"{}\" \"{}\".\"{}\"", cn, relation_schema(&f.stream.name), f.stream.name)
+                }
+            };
+            out.put_name(&alias);
+            out.push(f.ctx);
+        }
         if f.lock {
             out.push(blr::WRITELOCK);
         }
@@ -14408,9 +14803,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
             for (col, v) in sets {
                 out.push(blr::ASSIGNMENT);
                 emit_val(out, v);
-                out.push(blr::FIELD);
-                out.push(*ctx);
-                out.put_name(&col);
+                emit_field(out, *ctx, &col);
             }
             out.push(blr::END);
             if !ret.is_empty() {
@@ -14764,9 +15157,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
             for (c, v) in cols.iter().zip(&src.col_vals) {
                 out.push(blr::ASSIGNMENT);
                 emit_val(out, v);
-                out.push(blr::FIELD);
-                out.push(*tgt_ctx);
-                out.put_name(&c);
+                emit_field(out, *tgt_ctx, &c);
             }
             out.push(blr::END);
             if !ret.is_empty() {
@@ -14873,12 +15264,12 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
                     match act {
                         MergeAct::Upd(new_ctx, sets, ret) => {
                             out.push(if ret.is_empty() { blr::MODIFY } else { blr::MODIFY2 });
+                            modified_local(*tgt_ctx, *new_ctx);
                             out.extend_from_slice(&[*tgt_ctx, *new_ctx, blr::MARKS, 1, 2, blr::BEGIN]);
                             for (col, v) in sets {
                                 out.push(blr::ASSIGNMENT);
                                 emit_val(out, v);
-                                out.extend_from_slice(&[blr::FIELD, *new_ctx]);
-                                out.put_name(col);
+                                emit_field(out, *new_ctx, col);
                             }
                             out.push(blr::END);
                             if !ret.is_empty() {
@@ -14924,8 +15315,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
                 for (c, v) in cols.iter().zip(vals) {
                     out.push(blr::ASSIGNMENT);
                     emit_val(out, v);
-                    out.extend_from_slice(&[blr::FIELD, *store_ctx]);
-                                out.put_name(c);
+                    emit_field(out, *store_ctx, c);
                 }
                 out.push(blr::END);
                 if !ret.is_empty() {
@@ -14956,6 +15346,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
         }
         TrigStmt::PosUpdate(org, new, sets, ret) => {
             out.push(if ret.is_empty() { blr::MODIFY } else { blr::MODIFY2 });
+            modified_local(*org, *new);
             out.push(*org);
             out.push(*new);
             out.push(blr::MARKS);
@@ -14990,9 +15381,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
                 for (c, v) in cols.iter().zip(vals) {
                     out.push(blr::ASSIGNMENT);
                     emit_val(out, &v);
-                    out.push(blr::FIELD);
-                    out.push(ctx);
-                    out.put_name(&c);
+                    emit_field(out, ctx, &c);
                 }
                 out.push(blr::END);
             };
@@ -15023,13 +15412,12 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
             }
             for (mcol, i, _) in matching {
                 out.push(if *by_key { blr::EQL } else { blr::EQUIV });
-                out.push(blr::FIELD);
-                out.push(*org_ctx);
-                out.put_name(&mcol);
+                emit_field(out, *org_ctx, &mcol);
                 emit_val(out, held(*i).as_ref().unwrap_or(&vals[*i]));
             }
             out.push(blr::END);
             out.push(if ret.is_empty() { blr::MODIFY } else { blr::MODIFY2 });
+            modified_local(*org_ctx, *new_ctx);
             out.push(*org_ctx);
             out.push(*new_ctx);
             assign(out, *new_ctx, &mut again.iter().cloned());
@@ -15145,6 +15533,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
             } else {
                 blr::MODIFY2
             });
+            modified_local(*org, *new);
             out.push(*org);
             out.push(*new);
             out.push(blr::BEGIN);
@@ -17807,7 +18196,7 @@ impl<'a> P<'a> {
     fn returning_values(&mut self) -> Option<Vec<Val>> {
         let mut cols = Vec::new();
         loop {
-            let v = self.val()?;
+            let v = self.any_val()?;
             if val_has_subq(&v) {
                 return None;
             }
@@ -20224,12 +20613,15 @@ impl<'a> P<'a> {
                 let ctx = (self.streams.len() - 1) as u8 + self.base;
                 return Some(TrigStmt::Insert(st, ctx, Vec::new(), Vec::new()));
             }
-            if !matches!(self.t.get(self.i), Some(Tok::LParen)) {
-                return None;
-            }
-            self.i += 1;
-            let mut cols = Vec::new();
-            loop {
+            let listed = matches!(self.t.get(self.i), Some(Tok::LParen));
+            // (the caller writes a table's columns out; a declared one's are
+            // known here alone)
+            let mut cols = match listed {
+                true => Vec::new(),
+                false => is_local_table(&rel).then(|| catalog_columns(&rel))??,
+            };
+            self.i += listed as usize;
+            while listed {
                 let Some(Tok::Ident(c)) = self.t.get(self.i) else {
                     return None;
                 };
@@ -20377,6 +20769,10 @@ impl<'a> P<'a> {
                 && matches!(self.t.get(self.i + 1), Some(Tok::Ident(w)) if w == "CURRENT")
             {
                 self.i += 2;
+                // (`Relation "PUBLIC"."T" is not found in cursor "C"`)
+                if is_local_table(&st.name) {
+                    return None;
+                }
                 if !self.kw("OF") {
                     return None;
                 }
@@ -20696,12 +21092,13 @@ impl<'a> P<'a> {
                 }
                 let rel = rel.clone();
                 self.i += 1;
-                if !matches!(self.t.get(self.i), Some(Tok::LParen)) {
-                    return None;
-                }
-                self.i += 1;
-                let mut cols = Vec::new();
-                loop {
+                let listed = matches!(self.t.get(self.i), Some(Tok::LParen));
+                let mut cols = match listed {
+                    true => Vec::new(),
+                    false => is_local_table(&rel).then(|| catalog_columns(&rel))??,
+                };
+                self.i += listed as usize;
+                while listed {
                     let Some(Tok::Ident(c)) = self.t.get(self.i) else {
                         return None;
                     };
@@ -20924,6 +21321,9 @@ impl<'a> P<'a> {
                 j += 1;
             }
             if positioned {
+                if is_local_table(&rel) {
+                    return None;
+                }
                 return self.positioned_update(rel, rel_alias);
             }
             // the new-record placeholder is unnameable: SET targets
@@ -21935,7 +22335,7 @@ pub fn set_trigger_functions(funcs: Vec<(String, usize, usize)>) {
 }
 
 fn compile_trigger_rows(sql: &str, row: bool) -> Option<Vec<u8>> {
-    let r = compile_trigger_rows_inner(sql, row);
+    let r = with_local_tables(false, || compile_trigger_rows_inner(sql, row));
     TRIG_REL.with(|t| *t.borrow_mut() = None);
     ROW_TARGETS.with(|t| *t.borrow_mut() = None);
     let debug = end_source();
@@ -22081,6 +22481,7 @@ fn compile_trigger_rows_inner(sql: &str, row: bool) -> Option<Vec<u8>> {
         Var(usize),
         Cur(usize),
         Sub(usize),
+        Table(u16),
     }
     let mut decl_seq: Vec<TDecl> = Vec::new();
     let mut decl_toks: Vec<usize> = Vec::new();
@@ -22096,6 +22497,10 @@ fn compile_trigger_rows_inner(sql: &str, row: bool) -> Option<Vec<u8>> {
         }
         if p.kw("FUNCTION") {
             decl_seq.push(TDecl::Sub(p.sub_decl(true)?));
+            continue;
+        }
+        if p.local_table_ahead() {
+            decl_seq.push(TDecl::Table(p.local_table()?));
             continue;
         }
         let _ = p.kw("VARIABLE");
@@ -22182,6 +22587,10 @@ fn compile_trigger_rows_inner(sql: &str, row: bool) -> Option<Vec<u8>> {
                 dbg_src(&out, p.sub_debug[*si].begin);
                 dbg_sub(&p.sub_debug[*si]);
                 out.extend_from_slice(&p.sub_decls[*si])
+            }
+            TDecl::Table(n) => {
+                dbg_src(&out, *tok);
+                emit_local_decl(&mut out, *n);
             }
         }
     }

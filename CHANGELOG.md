@@ -112,7 +112,8 @@ v0.5.98 (2026-12-31) selectable procedures as tables, views over them, IN and BE
 v0.5.99 (2027-01-01) parameters and variables of domains compiled and checked, private members of packages, nested procedures read as rows, events and context of DDL triggers, totals of expressions read a row at a time,
 v0.5.100 (2027-01-01) arguments by name, selects and computed columns of any shape, faster DDL,
 v0.5.101 (2027-01-01) the national collations,
-v0.5.102 (2027-01-01) collations of domains, computed columns and views, collated sorts and joins by weights. The full per-increment record is the git
+v0.5.102 (2027-01-01) collations of domains, computed columns and views, collated sorts and joins by weights,
+v0.5.103 (2027-01-02) temporary tables declared in routines. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -220,6 +221,21 @@ The upstream suite: 1271 of 2893.
 - Over the 300 generated FULL joins, 186 explained trees are the engine's
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
+
+## 2027-01-02 — temporary tables declared in routines (`ods`, `dsql`, `exe`, `wire`)
+
+- **Converted**: `DECLARE [LOCAL] TEMPORARY TABLE` in procedures, functions, packages, triggers of tables and of
+  transactions, EXECUTE BLOCK and nested routines, with its indices and NOT NULLs. The compiler writes the engine's BLR
+  (`blr_dcl_local_table`, `blr_local_table_id`, `blr_outer_map`, columns by `blr_fid`); the executor keeps the rows with
+  the running routine: each level of a recursion has its own, a nested routine and an autonomous transaction see those
+  of the routine around them, an error takes back what its block did. Errors, places and dependencies are the engine's.
+- **Converted**: database triggers whose bodies declare routines or tables run through the compiler.
+- **Converted**: in bodies only the executor runs, `RDB$GET_CONTEXT` and `RDB$SET_CONTEXT`; `SUM` and `AVG` of INT128
+  without GROUP BY; texts assigned to FLOAT and DOUBLE; `RETURNING` of a condition (`RETURNING NOT B INTO C`).
+- **Fixed**: `CRYPT_HASH(X)` without its USING is the engine's Token unknown, at its place.
+- **Faster**: a row of a declared table is found by an index on an integer column: 5,000 such reads of 5,000 rows take
+  0.03 s, as in the engine, where reading the table for each took 12.6.
+- Gate: `localtables` (scripts on both servers; the engine checks and runs the routines made here).
 
 ## v0.5.102 — 2027-01-01
 

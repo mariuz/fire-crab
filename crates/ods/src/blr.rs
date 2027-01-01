@@ -1124,6 +1124,24 @@ fn walk_verb(r: &mut Reader, out: &mut BlrDecode, level: usize) -> Result<(), Bl
                                 consume_dtype(r, out).ok_or_else(|| trunc(r))?;
                             }
                         }
+                        // what kind it is, with nothing after
+                        2 => {}
+                        // blr_dcl_local_table_field_names
+                        3 => {
+                            let k = r.word().ok_or_else(|| trunc(r))? as usize;
+                            for _ in 0..k {
+                                read_name(r).ok_or_else(|| trunc(r))?;
+                            }
+                        }
+                        // ..._index: its name, flags, the segments' fields
+                        4 => {
+                            read_name(r).ok_or_else(|| trunc(r))?;
+                            r.byte().ok_or_else(|| trunc(r))?;
+                            let k = r.byte().ok_or_else(|| trunc(r))?;
+                            for _ in 0..k {
+                                r.word().ok_or_else(|| trunc(r))?;
+                            }
+                        }
                         other => return Err(BlrError::UnknownVerb { verb: other, offset: r.pos - 1 }),
                     }
                     Ok(())
@@ -1132,7 +1150,8 @@ fn walk_verb(r: &mut Reader, out: &mut BlrDecode, level: usize) -> Result<(), Bl
             Op::OuterMap => {
                 walk_tags(r, out, level, |tag, r, _, _| {
                     match tag {
-                        1 | 2 => {
+                        // a variable, a parameter, a declared table
+                        1..=3 => {
                             r.word().ok_or_else(|| trunc(r))?;
                             r.word().ok_or_else(|| trunc(r))?;
                         }

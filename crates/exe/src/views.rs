@@ -222,7 +222,7 @@ fn stmt<W: Walk>(w: &mut W, s: &mut Stmt) {
         Stmt::Raise(Some((_, Raised::Message(x)))) => expr(w, x),
         Stmt::Raise(Some((_, Raised::Values(values)))) => values.iter_mut().for_each(|x| expr(w, x)),
         Stmt::Raise(_) => {}
-        Stmt::CheckViolated | Stmt::InitVariable(_) | Stmt::Stall | Stmt::Leave(_) | Stmt::Continue(_) => {}
+        Stmt::CheckViolated | Stmt::InitVariable(_) | Stmt::Declared(_) | Stmt::Stall | Stmt::Leave(_) | Stmt::Continue(_) => {}
         Stmt::Begin(list) => list.iter_mut().for_each(|x| stmt(w, x)),
         Stmt::Label(_, x) | Stmt::Send(_, x) | Stmt::Loop(_, x) | Stmt::Savepoint(x) | Stmt::Merge(x, _) | Stmt::Positioned(x) => stmt(w, x),
         Stmt::For(_, r, x) => {
@@ -574,7 +574,7 @@ impl Walk for Columns {
 }
 
 pub(crate) fn reader(b: &[u8]) -> P<'_> {
-    P { cursors: Vec::new(), calls: Vec::new(), b, i: 0, long_literals: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, recursing: false, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names: None, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Unnamed }
+    P { cursors: Vec::new(), calls: Vec::new(), b, i: 0, long_literals: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, recursing: false, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names: None, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Unnamed, locals: crate::local::Locals::new() }
 }
 
 impl<'a> Expander<'a> {

@@ -450,6 +450,12 @@ qa/upstream-refusals.py DIR` lists each test's first refusal by its shape.
 - [ ] `ALTER COLUMN .. TYPE <domain>` of a domain that is NOT NULL or has a CHECK refuses (the rows are to be checked).
 - [ ] `MERGE` / `UPDATE OR INSERT .. VALUES (DECODE(..)) .. RETURNING V || '|'`: the engine returns the value in the width of
       the DECODE's type, this server as it is stored.
+- [ ] Left by the declared temporary tables (v0.5.103): text that is not ASCII in a body only the executor runs (5 of the
+      15 upstream `dtt` tests: literals, `RDB$DB_KEY` as an output); the plans of a block's own selects (`SET PLAN` over
+      EXECUTE BLOCK); `RDB$ERROR(MESSAGE)` in the compiler; an autonomous transaction under a handler, over the
+      database's tables, or where transactions have triggers; `PUBLIC.T` beside a declared `T`; a second table of the
+      routine around in one nested body (the engine 2182 ends on it); more than 1024 tables (2182 stores a body it cannot
+      run, later builds say so); outer variables and parameters in nested bodies.
 - [ ] Left by the national collations (v0.5.101): MULTI-LEVEL=1 with CASE INSENSITIVE (stored, a column of it
       refuses: its sort key says more than its equality); SIMILAR TO under one that folds; a DISTINCT whose
       WHERE reads another column (which spelling survives); CONTAINING over a NEXT or DOS437 column of letters
