@@ -111,6 +111,7 @@ tests.bugs.core_1263_test::test_1_a
 tests.bugs.core_1267_test::test_1
 tests.bugs.core_1274_test::test_1
 tests.bugs.core_1286_test::test_1
+tests.bugs.core_1291_test::test_1
 tests.bugs.core_1292_test::test_1
 tests.bugs.core_1312_test::test_1
 tests.bugs.core_1313_test::test_1
@@ -160,6 +161,7 @@ tests.bugs.core_1677_test::test_1
 tests.bugs.core_1690_test::test_1
 tests.bugs.core_1693_test::test_1
 tests.bugs.core_1715_test::test_1
+tests.bugs.core_1716_test::test_1
 tests.bugs.core_1735_test::test_1
 tests.bugs.core_1746_test::test_1
 tests.bugs.core_1749_test::test_1
@@ -180,6 +182,7 @@ tests.bugs.core_1935_test::test_1
 tests.bugs.core_1936_test::test_1
 tests.bugs.core_1945_test::test_1
 tests.bugs.core_1962_test::test_1
+tests.bugs.core_1986_test::test_1
 tests.bugs.core_1989_test::test_1
 tests.bugs.core_1997_test::test_1
 tests.bugs.core_2001_test::test_1
@@ -191,6 +194,7 @@ tests.bugs.core_2026_test::test_1
 tests.bugs.core_2027_test::test_1
 tests.bugs.core_2031_test::test_1
 tests.bugs.core_2038_test::test_1
+tests.bugs.core_2039_test::test_1
 tests.bugs.core_2044_test::test_1
 tests.bugs.core_2051_test::test_1
 tests.bugs.core_2061_test::test_1
@@ -306,6 +310,7 @@ tests.bugs.core_3055_test::test_1
 tests.bugs.core_3090_test::test_1
 tests.bugs.core_3091_test::test_1
 tests.bugs.core_3092_test::test_1
+tests.bugs.core_3094_test::test_1
 tests.bugs.core_3100_test::test_1
 tests.bugs.core_3101_test::test_1
 tests.bugs.core_3137_test::test_1
@@ -487,6 +492,7 @@ tests.bugs.core_4469_test::test_1
 tests.bugs.core_4473_test::test_1
 tests.bugs.core_4477_test::test_1
 tests.bugs.core_4480_test::test_1
+tests.bugs.core_4484_test::test_1
 tests.bugs.core_4488_test::test_1
 tests.bugs.core_4497_test::test_1
 tests.bugs.core_4555_test::test_1
@@ -532,12 +538,14 @@ tests.bugs.core_4884_test::test_1
 tests.bugs.core_4898_test::test_1
 tests.bugs.core_4899_test::test_1
 tests.bugs.core_4909_test::test_1
+tests.bugs.core_4923_test::test_1
 tests.bugs.core_4928_test::test_1
 tests.bugs.core_4929_test::test_1
 tests.bugs.core_4940_test::test_1
 tests.bugs.core_4943_test::test_1
 tests.bugs.core_4947_test::test_1
 tests.bugs.core_4950_test::test_1
+tests.bugs.core_4954_test::test_1
 tests.bugs.core_4970_test::test_1
 tests.bugs.core_4977_test::test_1
 tests.bugs.core_4980_test::test_1
@@ -578,9 +586,11 @@ tests.bugs.core_5351_test::test_1
 tests.bugs.core_5364_test::test_1
 tests.bugs.core_5367_test::test_1
 tests.bugs.core_5381_test::test_1
+tests.bugs.core_5383_test::test_1
 tests.bugs.core_5392_test::test_1
 tests.bugs.core_5395_test::test_1
 tests.bugs.core_5408_test::test_1
+tests.bugs.core_5410_test::test_1
 tests.bugs.core_5414_test::test_1
 tests.bugs.core_5421_test::test_1
 tests.bugs.core_5423_test::test_1
@@ -743,14 +753,17 @@ tests.bugs.gh_6963_test::test_1
 tests.bugs.gh_6987_test::test_1
 tests.bugs.gh_6998_test::test_1
 tests.bugs.gh_7031_test::test_1
+tests.bugs.gh_7034_test::test_1
 tests.bugs.gh_7045_test::test_1
 tests.bugs.gh_7048_test::test_1
 tests.bugs.gh_7056_test::test_1
 tests.bugs.gh_7064_test::test_1
+tests.bugs.gh_7090_test::test_1
 tests.bugs.gh_7092_test::test_1
 tests.bugs.gh_7108_test::test_1
 tests.bugs.gh_7124_test::test_1
 tests.bugs.gh_7128_test::test_1
+tests.bugs.gh_7129_test::test_1
 tests.bugs.gh_7133_test::test_1
 tests.bugs.gh_7140_test::test_1
 tests.bugs.gh_7178_test::test_1
@@ -764,6 +777,7 @@ tests.bugs.gh_7243_test::test_1
 tests.bugs.gh_7269_test::test_1
 tests.bugs.gh_7276_test::test_1
 tests.bugs.gh_7288_test::test_1
+tests.bugs.gh_7382_test::test_1
 tests.bugs.gh_7413_test::test_1
 tests.bugs.gh_7446_check_regression_test::test_1
 tests.bugs.gh_7456_test::test_1
@@ -791,6 +805,7 @@ tests.bugs.gh_7710_test::test_1
 tests.bugs.gh_7729_test::test_1
 tests.bugs.gh_7730_test::test_1
 tests.bugs.gh_7744_test::test_1
+tests.bugs.gh_7759_test::test_1
 tests.bugs.gh_7767_test::test_1
 tests.bugs.gh_7795_test::test_1
 tests.bugs.gh_7810_test::test_1
@@ -1000,6 +1015,7 @@ tests.functional.domain.alter.test_02::test_1
 tests.functional.domain.alter.test_03::test_1
 tests.functional.domain.alter.test_04::test_1
 tests.functional.domain.create.test_41::test_1
+tests.functional.domain.create.test_54::test_1
 tests.functional.domain.drop.test_01::test_1
 tests.functional.domain.drop.test_02::test_1
 tests.functional.exception.alter.test_01::test_1

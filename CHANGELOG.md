@@ -218,6 +218,13 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
+## v0.5.99 — 2027-01-01
+
+Domains, private package members and nested procedures read as rows in compiled code;
+DDL triggers see every event; totals of expressions read a row at a time.
+The full sweep: 716 gates, 31,931 checks the same as the engine.
+The upstream suite: 1468 of 2893.
+
 ## 2027-01-01 — domains in stored code, private members, nested procedures as rows (`dsql`, `exe`, `ods`, `wire`)
 
 **Converted**
