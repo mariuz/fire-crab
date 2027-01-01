@@ -63,6 +63,9 @@ interrupted() { # <dsn> <sql>
 both() { # <label> <sql>
     local e f
     e=$(interrupted "127.0.0.1/$REAL:$ENG" "$2"); f=$(interrupted "127.0.0.1/$PORT:$FC" "$2")
+    # (an empty answer: the Ctrl-C came before isql had connected)
+    for _ in 1 2 3; do [ -n "$e" ] && break; sleep 1; e=$(interrupted "127.0.0.1/$REAL:$ENG" "$2"); done
+    for _ in 1 2 3; do [ -n "$f" ] && break; sleep 1; f=$(interrupted "127.0.0.1/$PORT:$FC" "$2"); done
     case "$e" in *"operation was cancelled"*) ;; *) echo "FAIL $1: the engine was not cancelled [$e]"; fail=1; n=$((n + 1)); return;; esac
     verdict "$1" "$f" "$e"
 }
