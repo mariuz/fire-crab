@@ -468,7 +468,7 @@ pin  "11 CONTROL a BIGINT" "select id from t1 where b in (100, '300') order by 1
 pin  "11 CONTROL NUMERIC against text and number" "select id from t1 where n in ('1.5', 2) order by 1;" "ID|1"
 
 echo "--- 12. recorded, not fixed: each still refuses (or raises another error) where the engine answers"
-refused "12 a parenthesised join as ONE operand of a join" "select t1.id, t2.id, t3.k from t1 join (t2 join t3 on t3.k = t2.id) on t2.t1id = t1.id order by 1,2;"
+same "12 a parenthesised join as ONE operand of a join" "select t1.id, t2.id, t3.k from t1 join (t2 join t3 on t3.k = t2.id) on t2.t1id = t1.id order by 1,2;"
 same "12 a CORRELATED IN as a value" "select id, a in (select t1id from t2 where t2.t1id = t1.id) r from t1 order by 1;"
 same "12 NOT (IN) as a value" "select id, not (a in (select x from t2)) r from t1 order by 1;"
 same "12 a merged name in WHERE over a FULL join" "select k from t3 a full join (select 5 k, 'q' n from rdb\$database) b using (k) where k > 1 order by 1;"
