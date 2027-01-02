@@ -224,6 +224,13 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
+## v0.5.104 — 2027-01-02
+
+Text outside ASCII, RDB$ERROR and exceptions of triggers in compiled routines;
+statements whose triggers write take time by their rows, not by the square of them.
+The full sweep: 723 gates, 32,089 checks the same as the engine.
+The upstream suite: 1558 of 2892.
+
 ## 2027-01-02 — text outside ASCII and RDB$ERROR in compiled routines (`ods`, `dsql`, `exe`, `wire`)
 
 - **Faster**: a statement over a table whose triggers write took time by the square of its rows: `INSERT .. SELECT` of
