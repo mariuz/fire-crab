@@ -33,6 +33,7 @@ use fire_crab_ods::sortrec::{self, SlotDesc, TieField, NO_SCALE};
 /// keeps its own copy because the two crates face opposite directions
 /// (one writes the bytes, one runs them) and must not be able to
 /// drift in lockstep by sharing a constant.
+mod bands;
 pub mod cvt_datetime;
 mod joins;
 mod local;
@@ -14434,6 +14435,31 @@ impl<'a> Exec<'a> {
                 return Ok(Some(self.through_written(rel, Vec::new(), found)));
             }
             return Ok(None);
+        }
+        // (few records written: every one of them is looked at)
+        const FEW: usize = 200;
+        let own = self.overlay.get(&rel).map_or(0, |w| w.len());
+        if own <= FEW {
+            let asked = bands::Asked { rel, name, context, table: &table, value: &key_value };
+            if let Some(found) = self.bands_of(&asked, b, ranges)? {
+                if let Some(recnos) = self.records_in(rel, &found) {
+                    if found.keyed {
+                        self.keyed_contexts.insert(context);
+                    }
+                    // (what reads them itself takes their numbers: [Exec::plain_totals])
+                    if let (Some(numbers @ None), false) = (&mut self.hits, written) {
+                        *numbers = Some(recnos);
+                        return Ok(Some(Vec::new()));
+                    }
+                    let w = self.wanted(context, name);
+                    let rows = self.fetch_by_recno(rel, formats, recnos, w.as_deref().map(|v| v.as_slice()))?;
+                    if !written {
+                        return Ok(Some(rows));
+                    }
+                    let mine = self.overlay.get(&rel).into_iter().flatten().map(|(n, _)| *n).collect();
+                    return Ok(Some(self.through_written(rel, rows, mine)));
+                }
+            }
         }
         let Some(irt) = fire_crab_ods::btr::find_index_root(self.file, self.page_size, rel) else { return Ok(None) };
         let tips = self.tip_chain()?;

@@ -391,6 +391,7 @@ enum PredKind {
 /// a parenthesis that opens right after ON and closes where the condition
 /// ends - the FROM's end or the next JOIN - comes off.
 mod outer;
+pub mod retrieval;
 pub use outer::convert_outer_joins;
 
 fn unwrap_on_parens(from: &str) -> String {

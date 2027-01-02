@@ -25,6 +25,8 @@ use fire_crab_ods::ddl::{Grantee, RefAction};
 
 #[path = "argnames.rs"]
 mod argnames;
+#[path = "plan_lines.rs"]
+mod plan_lines;
 #[path = "privs.rs"]
 mod privs;
 #[path = "rowdump.rs"]
@@ -4793,8 +4795,39 @@ fn prepare_flags(describe: &[u8]) -> i32 {
 }
 
 fn respond_prepare(s: &mut TcpStream, enc: &mut Option<Rc4>, describe: &[u8]) -> std::io::Result<()> {
+    let describe = &info_that_fits(describe, INFO_ROOM.with(|r| r.get()))[..];
     let warnings = PREPARE_WARNINGS.with(|p| std::mem::take(&mut *p.borrow_mut()));
     write_prepare_response(s, enc, describe, &warnings)
+}
+
+thread_local! {
+    /// the length of the buffer the client of this prepare has for its answer
+    static INFO_ROOM: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The answer to a statement's info items as a buffer of `room` bytes takes
+/// it (put_item of dsql.cpp): up to the first item that has no place, and
+/// isc_info_truncated there. The client asks for the variables that are left
+/// with isc_info_sql_sqlda_start.
+fn info_that_fits(info: &[u8], room: usize) -> std::borrow::Cow<'_, [u8]> {
+    if info.len() <= room || room == 0 {
+        return info.into();
+    }
+    let mut at = 0;
+    while at < info.len() {
+        // (isc_info_end, _truncated, and what opens and closes a section)
+        let len = match info[at] {
+            1 | 2 | 4 | 5 | 8 => 1,
+            _ => 3 + info.get(at + 1..at + 3).map_or(0, |l| u16::from_le_bytes([l[0], l[1]]) as usize),
+        };
+        if at + len >= room {
+            break;
+        }
+        at += len;
+    }
+    let mut fits = info[..at].to_vec();
+    fits.push(2); // isc_info_truncated
+    fits.into()
 }
 
 /// THE WARNINGS RIDE THE FIRST PREPARE OF A TEXT ONLY. The engine keeps
@@ -38069,11 +38102,12 @@ fn create_partial_index_ddl(
     src: &str,
 ) -> Result<(), ExecErr> {
     let refuse = || ExecErr::from("an index condition this server cannot evaluate");
-    let blr = with_routine_default_cs(|| fire_crab_dsql::compile_index_condition(src)).ok_or_else(refuse)?;
     let rel = fire_crab_ods::resolve_relation(work, page_size, table).ok_or_else(refuse)?;
     let formats = fire_crab_ods::relation_formats(work, page_size, rel);
     let (_, descs) = formats.iter().max_by_key(|(n, _)| *n).cloned().ok_or_else(refuse)?;
     let columns = relation_columns(work, page_size, table);
+    let booleans = boolean_columns(&columns, &descs);
+    let blr = with_routine_default_cs(|| fire_crab_dsql::compile_index_condition(src, &booleans)).ok_or_else(refuse)?;
     let p = index_condition(src, &columns, &descs).ok_or_else(refuse)?;
     let mut filter = |values: &[Value]| -> Result<bool, String> { p.matches(values).map_err(|e| format!("{:?}", e)) };
     fire_crab_ods::ddl::create_partial_index(
@@ -38137,6 +38171,12 @@ fn index_text_ttype(e: &Expr, descs: &[Descriptor]) -> Option<u16> {
         (_, _, TfCs::Att) if CURRENT_ATT_CS.with(|c| c.get()) == 0 => Some(0),
         _ => expr_text_ttype(e, descs).map(|t| t & 0xFF),
     }
+}
+
+/// A table's BOOLEAN columns.
+fn boolean_columns(columns: &[RelationColumn], descs: &[Descriptor]) -> Vec<String> {
+    let is = |c: &&RelationColumn| descs.get(c.field_id as usize).is_some_and(|d| d.dtype == fire_crab_ods::format::dtype::BOOLEAN);
+    columns.iter().filter(is).map(|c| c.name.clone()).collect()
 }
 
 /// A partial index's condition (`WHERE ..`) over its table's columns.
@@ -38261,7 +38301,7 @@ fn create_expression_index_ddl(
     };
     let condition = match cond {
         Some(c) => Some((
-            with_routine_default_cs(|| fire_crab_dsql::compile_index_condition(c)).ok_or_else(refuse)?,
+            with_routine_default_cs(|| fire_crab_dsql::compile_index_condition(c, &boolean_columns(&columns, &descs))).ok_or_else(refuse)?,
             c,
             index_condition(c, &columns, &descs).ok_or_else(refuse)?,
         )),
@@ -58693,6 +58733,13 @@ fn choose_index_inner(
     // the engine sorts another index's retrieval: `N > 12.505 ORDER BY T`
     // is `SORT (WIDE INDEX (WIDE_N))` on 2182, not `ORDER WIDE_T`)
     let (approved, opt_navigates, one_scan) = *db.meta_memo("idx-gate", sql, || {
+        // (the engine's own rules, for every index and every shape of a WHERE)
+        if let Some(r) = plan_lines::one_table_read_of(db, sql).map(|t| t.read) {
+            if r.inversion.iter().all(|n| !n.is_empty()) {
+                let one = r.inversion.iter().all(|n| *n == r.inversion[0]);
+                return (r.navigation.is_some() || !r.inversion.is_empty(), r.navigation.is_some(), r.navigation.is_none() && one);
+            }
+        }
         match fire_crab_opt::plan_query(&db.bytes(), db.page_size, sql) {
             Ok(plan) => match plan.streams.as_slice() {
                 [fire_crab_opt::Stream { access: fire_crab_opt::Access::Index(names), .. }] => (true, false, names.len() == 1),
@@ -70708,6 +70755,47 @@ fn find_depth0_for_update(up: &str) -> Option<usize> {
 /// does not compute - so a sorted or index-ordered read, a compound
 /// index and a third band leave the explained plan unanswered.
 fn legacy_plan_text(plan: &Plan, db: &Option<Database>, sql: &str) -> (String, String) {
+    // (a limit written behind, as one before the select list: the readers of
+    // the text know that one)
+    let headed = has_limit_tail(sql)
+        .then(|| strip_modifiers(sql))
+        .flatten()
+        .filter(|(core, .., bad_order)| !bad_order && split_union(core).is_none() && core.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("SELECT ")))
+        .map(|(core, distinct, skip, take, _)| {
+            let first = take.map_or(String::new(), |n| format!("FIRST {n} "));
+            let skip = if skip > 0 { format!("SKIP {skip} ") } else { String::new() };
+            format!("SELECT {first}{skip}{}{}", if distinct { "DISTINCT " } else { "" }, &core[7..])
+        });
+    let sql = headed.as_deref().unwrap_or(sql);
+    // a statement of more parts than one table's or one join's read
+    let up = sql.to_ascii_uppercase();
+    let nested = up.match_indices('(').any(|(k, _)| up[k + 1..].trim_start().starts_with("SELECT")) || find_word(&up, "WITH", 0) == Some(0);
+    if nested {
+        if let Some(lines) = plan_lines::composed_plan_text(db, sql) {
+            return (lines, part_plan_text(plan, db, sql).1);
+        }
+    }
+    let part = part_plan_text(plan, db, sql);
+    if part.0.is_empty() && !nested {
+        if let Some(lines) = plan_lines::composed_plan_text(db, sql) {
+            return (lines, String::new());
+        }
+    }
+    part
+}
+
+/// The plan of one table's read or of one join's ([plan_lines] for the rest).
+fn part_plan_text(plan: &Plan, db: &Option<Database>, sql: &str) -> (String, String) {
+    let (line, explained) = described_plan_text(plan, db, sql);
+    // one table's read is asked of the optimizer's own rules
+    // ([fire_crab_opt::retrieval])
+    match plan_lines::one_table_line(db, sql).map(|l| format!("\n{l}")) {
+        Some(l) if l != line => (l, String::new()),
+        _ => (line, explained),
+    }
+}
+
+fn described_plan_text(plan: &Plan, db: &Option<Database>, sql: &str) -> (String, String) {
     let described = legacy_plan_text_of(plan, db, sql);
     if !described.0.is_empty() {
         return described;
@@ -70755,7 +70843,7 @@ fn join_plan_text(db: &Option<Database>, sql: &str) -> Option<(String, String)> 
     let dbr = db.as_ref()?;
     // a VIEW among the streams: planned as its base tables (see
     // [expand_join_views]), the statement without it planned instead
-    match expand_join_views(dbr, sql) {
+    match expand_join_views(dbr, sql, &[]) {
         None => return None,
         Some(Some((flat, names))) => {
             let (mut line, mut explained) = join_plan_text(db, &flat)?;
@@ -71322,6 +71410,19 @@ struct FromItem {
 /// else (an outer or cross join, a comma, a derived table, a quoted name).
 fn inner_join_items(tables: &str) -> Option<Vec<FromItem>> {
     let up = mask_literals(&tables.to_ascii_uppercase());
+    if up.contains(',') && !up.contains(['"', '(']) && find_word(&up, "JOIN", 0).is_none() {
+        return tables
+            .split(',')
+            .map(|t| {
+                let words: Vec<&str> = t.split_whitespace().filter(|w| !w.eq_ignore_ascii_case("AS")).collect();
+                match words.as_slice() {
+                    [t] => Some(FromItem { name: t.to_string(), alias: None, on: None }),
+                    [t, a] => Some(FromItem { name: t.to_string(), alias: Some(a.to_string()), on: None }),
+                    _ => None,
+                }
+            })
+            .collect();
+    }
     if up.contains(['"', '(', ',']) || ["LEFT", "RIGHT", "FULL", "CROSS", "NATURAL", "USING", "LATERAL", "OUTER"].iter().any(|w| find_word(&up, w, 0).is_some()) {
         return None;
     }
@@ -71377,12 +71478,15 @@ fn inner_join_items(tables: &str) -> Option<Vec<FromItem>> {
 /// flatten - grouped, DISTINCT, sorted, FIRST, over an expression or an
 /// outer join, over another view - or a statement it cannot rewrite.
 #[allow(clippy::type_complexity)]
-fn expand_join_views(db: &Database, sql: &str) -> Option<Option<(String, Vec<(String, String)>)>> {
+fn expand_join_views(db: &Database, sql: &str, named: &[plan_lines::Named]) -> Option<Option<(String, Vec<(String, String)>)>> {
     let (proj, table, wher, group, having, order) = split_query(sql)?;
     let Some(items) = inner_join_items(table) else {
         return Some(None);
     };
-    if !items.iter().any(|it| canon_ident(&it.name).is_some_and(|n| is_view(db, &n))) {
+    // (a CTE or a derived table of the statement goes before the catalog)
+    let body = |n: &str| named.iter().find(|x| x.name.eq_ignore_ascii_case(n));
+    let of_view = |n: &str| body(n).is_some() || is_view(db, n);
+    if !items.iter().any(|it| canon_ident(&it.name).is_some_and(|n| of_view(&n))) {
         return Some(None);
     }
     if sql.contains('"') {
@@ -71394,9 +71498,12 @@ fn expand_join_views(db: &Database, sql: &str) -> Option<Option<(String, Vec<(St
     let mut pieces: Vec<String> = Vec::new();
     let mut view_wheres: Vec<String> = Vec::new();
     let mut outer_ons: Vec<Option<String>> = Vec::new();
-    for it in &items {
+    // the columns of the streams that are tables: a bare one may be theirs
+    let mut plain: Vec<String> = Vec::new();
+    for (place, it) in items.iter().enumerate() {
         let canon = canon_ident(&it.name)?;
-        if !is_view(db, &canon) {
+        if !of_view(&canon) {
+            plain.extend(db.relation_meta(&canon)?.columns.iter().map(|c| c.name.to_ascii_uppercase()));
             pieces.push(match &it.alias {
                 Some(a) => format!("{} {}", it.name, a),
                 None => it.name.clone(),
@@ -71405,7 +71512,26 @@ fn expand_join_views(db: &Database, sql: &str) -> Option<Option<(String, Vec<(St
             continue;
         }
         let q = it.alias.clone().unwrap_or_else(|| it.name.clone()).to_ascii_uppercase();
-        let vd = view_of(db, &canon)?;
+        let (mut vd, shown_as) = match body(&canon) {
+            // (a derived table's own name is its alias: none, and it has none)
+            Some(n) if it.alias.is_none() || n.name.starts_with("FC_D") => (n.def.clone(), n.shown.clone()),
+            Some(n) => (n.def.clone(), Some(format!("\"{q}\""))),
+            None => (view_of(db, &canon)?, Some(match &it.alias {
+                Some(_) => format!("\"{q}\""),
+                None => format!("\"{}\".\"{canon}\"", relation_schema(db, &canon).unwrap_or_else(|| "PUBLIC".into())),
+            })),
+        };
+        let shown_as = shown_as.map(|s| format!("{s} ")).unwrap_or_default();
+        if mask_literals(&vd.source.to_ascii_uppercase())[6..].contains("SELECT") {
+            return None; // (a bare column of a subquery may be another's)
+        }
+        // one over views of its own: those first
+        let mut below: Vec<(String, String)> = Vec::new();
+        let others: Vec<plan_lines::Named> = named.iter().filter(|n| !n.name.eq_ignore_ascii_case(&canon)).cloned().collect();
+        if let Some((flat, names)) = expand_join_views(db, &vd.source, &others)? {
+            vd.source = flat;
+            below = names;
+        }
         let (vproj, vtab, vwhere, vgroup, vhaving, vorder) = split_query(&vd.source)?;
         if vgroup.is_some() || vhaving.is_some() || vorder.is_some() {
             return None;
@@ -71424,10 +71550,13 @@ fn expand_join_views(db: &Database, sql: &str) -> Option<Option<(String, Vec<(St
                 return None;
             }
             let inner = b.alias.clone().unwrap_or_else(|| b.name.clone()).to_ascii_uppercase();
-            let tok = format!("{q}__{inner}");
+            let tok = format!("FC{place}_{q}__{inner}");
             let shown = match &b.alias {
-                Some(a) => format!("\"{q}\" \"{}\"", a.to_ascii_uppercase()),
-                None => format!("\"{q}\" \"{}\".\"{bt}\"", relation_schema(db, &bt).unwrap_or_else(|| "PUBLIC".into())),
+                Some(a) => match below.iter().find(|(t, _)| t == a) {
+                    Some((_, s)) => format!("{shown_as}{s}"),
+                    None => format!("{shown_as}\"{}\"", a.to_ascii_uppercase()),
+                },
+                None => format!("{shown_as}\"{}\".\"{bt}\"", relation_schema(db, &bt).unwrap_or_else(|| "PUBLIC".into())),
             };
             names.push((tok.clone(), shown));
             known.push((inner, tok.clone()));
@@ -71453,18 +71582,20 @@ fn expand_join_views(db: &Database, sql: &str) -> Option<Option<(String, Vec<(St
         }
         let mut cmap = Vec::new();
         for (vc, item) in vd.cols.iter().zip(&vitems) {
-            let w: Vec<&str> = item.split_whitespace().collect();
-            let expr = match w.as_slice() {
-                [e] | [e, _] => *e,
-                [e, as_, _] if as_.eq_ignore_ascii_case("AS") => *e,
-                _ => return None,
-            };
+            let expr = split_alias(item).0.trim();
             let (qual, col) = match expr.split_once('.') {
                 Some((a, c)) => (Some(a), c),
                 None => (None, expr),
             };
-            if !col.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$') {
-                return None;
+            if col.starts_with(|c: char| c.is_ascii_digit()) || !col.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$') {
+                // an expression: itself in the column's place, over the base
+                // columns (an aggregate's is no row's)
+                let up = mask_literals(&expr.to_ascii_uppercase());
+                if ["SELECT", "OVER", "COUNT", "SUM", "AVG", "MIN", "MAX", "LIST"].iter().any(|w| find_word(&up, w, 0).is_some()) {
+                    return None;
+                }
+                cmap.push((vc.to_ascii_uppercase(), format!("({})", map_column_refs(expr, &|q, c| inner_ref(q, c)))));
+                continue;
             }
             cmap.push((vc.to_ascii_uppercase(), inner_ref(qual, col)?));
         }
@@ -71475,9 +71606,7 @@ fn expand_join_views(db: &Database, sql: &str) -> Option<Option<(String, Vec<(St
             if k == 0 {
                 outer_ons.push(it.on.clone());
             } else {
-                let on = b.on.as_deref()?;
-                let mapped = map_column_refs(on, &|q, c| inner_ref(q, c));
-                outer_ons.push(Some(mapped));
+                outer_ons.push(b.on.as_deref().map(|on| map_column_refs(on, &|q, c| inner_ref(q, c))));
             }
         }
         if let Some(w) = vwhere {
@@ -71488,7 +71617,12 @@ fn expand_join_views(db: &Database, sql: &str) -> Option<Option<(String, Vec<(St
     // the outer statement: each `<view qualifier>.<column>` to its base
     let outer = |s: &str| -> String {
         map_column_refs(s, &|q, c| {
-            let q = q?;
+            let Some(q) = q else {
+                // a bare column of one view alone
+                let mut of = maps.iter().filter_map(|(_, m)| m.iter().find(|(vc, _)| vc.eq_ignore_ascii_case(c)));
+                let (_, e) = of.next()?;
+                return (of.next().is_none() && !plain.iter().any(|p| p.eq_ignore_ascii_case(c))).then(|| e.clone());
+            };
             let (_, cmap) = maps.iter().find(|(v, _)| v.eq_ignore_ascii_case(q))?;
             cmap.iter().find(|(vc, _)| vc.eq_ignore_ascii_case(c)).map(|(_, e)| e.clone())
         })
@@ -71496,7 +71630,7 @@ fn expand_join_views(db: &Database, sql: &str) -> Option<Option<(String, Vec<(St
     let mut from_s = String::new();
     for (k, p) in pieces.iter().enumerate() {
         if k > 0 {
-            from_s.push_str(" JOIN ");
+            from_s.push_str(if outer_ons[k].is_some() { " JOIN " } else { ", " });
         }
         from_s.push_str(p);
         if let Some(on) = &outer_ons[k] {
@@ -73180,6 +73314,9 @@ fn aggregate_plan_text_line(db: &Option<Database>, sql: &str) -> Option<(String,
     let up_tab = mask_literals(&table.to_ascii_uppercase());
     if table.contains(['(', ',']) || find_word(&up_tab, "JOIN", 0).is_some() {
         return None;
+    }
+    if db.as_ref().zip(table.split_whitespace().next().and_then(canon_ident)).is_some_and(|(d, n)| is_view(d, &n)) {
+        return None; // (planned by its tables: [plan_lines])
     }
     // an aggregate statement: grouped, or an aggregate call in its list
     let calls_aggregate = ["COUNT", "SUM", "AVG", "MIN", "MAX"].iter().any(|f| {
@@ -100429,22 +100566,40 @@ fn answer_prepare(
 
     let mut d = Vec::new();
     let mut i = 0usize;
+    let mut start = 1usize;
     while i < items.len() {
         match items[i] {
             21 => int_item(&mut d, 21, stmt_type_announced(plan, for_update)),
             27 => int_item(&mut d, 27, stmt_flags_of(plan)), // isc_info_sql_stmt_flags
             22 => {
                 let t = PLAN_TEXT.with(|p| p.borrow().clone());
+                // (one its two bytes of length cannot say: no more is told)
+                if t.len() > u16::MAX as usize {
+                    d.push(2); // isc_info_truncated
+                    return d;
+                }
                 str_item(&mut d, 22, &t) // isc_info_sql_get_plan
             }
             26 => {
                 // isc_info_sql_explain_plan - only when there is one
                 let t = EXPLAIN_TEXT.with(|p| p.borrow().clone());
+                if t.len() > u16::MAX as usize {
+                    d.push(2);
+                    return d;
+                }
                 if !t.is_empty() {
                     str_item(&mut d, 26, &t)
                 }
             }
             6 => int_item(&mut d, 6, out_vars.len() as i32), // num_variables
+            // isc_info_sql_sqlda_start: the first variable wanted, where an
+            // earlier answer had no room for them all
+            20 => {
+                let len = items.get(i + 1).copied().unwrap_or(0) as usize;
+                let given = items.get(i + 2..i + 2 + len).unwrap_or(&[]);
+                start = given.iter().take(2).rev().fold(0, |n, b| n << 8 | *b as usize);
+                i += 1 + len;
+            }
             tag @ (4 | 5) => {
                 // collect the per-var item template up to describe_end
                 let mut tmpl = Vec::new();
@@ -100460,7 +100615,7 @@ fn answer_prepare(
                 if tmpl.first() == Some(&7) {
                     int_item(&mut d, 7, vars.len() as i32);
                 }
-                for (n, v) in vars.iter().enumerate() {
+                for (n, v) in vars.iter().enumerate().skip(start.saturating_sub(1)) {
                     for &t in &tmpl {
                         match t {
                             7 => {} // count, already answered
@@ -168327,7 +168482,8 @@ fn after_auth(
                 if std::env::var("FC_SRV_TRACE").is_ok() {
                     eprintln!("[srv] op_prepare items: {:?}", prep_items);
                 }
-                read_int(&mut s, &mut dec)?; // buffer length
+                let room = read_int(&mut s, &mut dec)?.max(0) as usize; // buffer length
+                INFO_ROOM.with(|r| r.set(room));
                 // p_sqlst_flags (FB6/proto 20+): IStatement's
                 // PREPARE_REQUIRE_SEMICOLON is isql's SET AUTOTERM
                 let need_semicolon = best >= 20 && read_int(&mut s, &mut dec)? & 0x80 != 0;
@@ -170419,14 +170575,16 @@ fn after_auth(
                 use_stmt!(h);
                 read_int(&mut s, &mut dec)?; // incarnation
                 let items = read_wire_bytes(&mut s, &mut dec)?;
-                read_int(&mut s, &mut dec)?; // buffer length
+                let room = read_int(&mut s, &mut dec)?.max(0) as usize; // buffer length
                 if std::env::var("FC_SRV_TRACE").is_ok() {
                     eprintln!("[srv] op_info_sql items: {:?}", items);
                 }
                 // `stmt_sql` is this HANDLE's text - [switch_stmt] restored
                 // it at the use_stmt! above, beside the plan
                 note_plan_text_for(&items, &plan, &database, &stmt_sql);
-                let info = answer_info_sql(&items, &*plan, last_dml, if items.contains(&23) { selected_count(&stmt_sql, last_dml) } else { 0 }, stmt_for_update(&stmt_sql));
+                let sections = !items.contains(&23) && (items.first() == Some(&20) || items.iter().any(|i| matches!(i, 4 | 5)));
+                let info = if sections { answer_prepare(&items, &plan, &stmt_params, att_cs, stmt_for_update(&stmt_sql)) } else { answer_info_sql(&items, &*plan, last_dml, if items.contains(&23) { selected_count(&stmt_sql, last_dml) } else { 0 }, stmt_for_update(&stmt_sql)) };
+                let info = info_that_fits(&info, room);
                 let mut w = W::default();
                 w.int(OP_RESPONSE).int(0).int(0).int(0).bytes(&info).int(0);
                 w.send(&mut s, &mut enc)?;

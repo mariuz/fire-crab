@@ -115,7 +115,9 @@ v0.5.101 (2027-01-01) the national collations,
 v0.5.102 (2027-01-01) collations of domains, computed columns and views, collated sorts and joins by weights,
 v0.5.103 (2027-01-02) temporary tables declared in routines,
 v0.5.104 (2027-01-02) text outside ASCII and RDB$ERROR in compiled routines, statements with triggers that write in
-linear time. The full per-increment record is the git
+linear time,
+v0.5.105 (2027-01-02) the plan lines of one table as the engine's optimizer chooses them, indexes of every kind read by
+the executor. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -223,6 +225,23 @@ The upstream suite: 1271 of 2893.
 - Over the 300 generated FULL joins, 186 explained trees are the engine's
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
+
+## 2027-01-02 — plan lines, and the indexes the executor reads (`ods`, `opt`, `dsql`, `exe`, `wire`)
+
+- **Faster**: the executor reads an index of texts, dates, several columns or an expression; it knew those of one number
+  and scanned the table for the rest. Over 300,000 rows a lookup of a text, a date or two columns takes 1 to 4 ms, where
+  it took 50 to 230 (the engine 1 to 5). Ranges behind equal columns, `STARTING WITH`, `LIKE 'x%'`, `IS NULL`, `IN` and
+  the two sides of an OR are looked up too, and of several indexes the most selective is read (`crates/exe/src/bands.rs`).
+- **Converted**: the choice of indexes for one table is the engine's (`Retrieval.cpp`, `crates/opt/src/retrieval.rs`):
+  compound, descending, partial, boolean and expression indexes, several for one condition, the index an ORDER BY,
+  GROUP BY, MIN or MAX walks, a user's `PLAN`.
+- **Converted**: the legacy plan of a whole statement is put together from those of its parts
+  (`crates/wire/src/plan_lines.rs`): derived tables, CTEs, views, unions, DISTINCT, subqueries each under its own line,
+  semi-joins, UPDATE and DELETE.
+- **Converted**: a result of more columns than the client's buffer describes is described in parts, as the client asks on.
+- **Converted**: `CREATE INDEX .. WHERE <boolean column>`, `NOT` and `IS TRUE` of one.
+- Gate: `planlines` - 318 statements and 1,100 random ones planned on both servers, and the rows of 1,250 random
+  conditions over indexes of every kind.
 
 ## v0.5.104 — 2027-01-02
 

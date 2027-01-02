@@ -93,7 +93,7 @@ same "select * from t as x where x.a = 10;"          # a column qualified by the
 same "select * from t where b = 'x' and a = 10;"     # the compound index that covers both
 same "select * from t where b starting with 'x';"
 same "select * from t where b like 'x%';"
-differs "select * from t where a = 10 and c = 5;"    # two indexes at once
+same "select * from t where a = 10 and c = 5;"    # two indexes at once
 same "select * from t where a > 5 order by a;"
 same "select id, a + 1 from t where c is null;"
 same "select * from t where a is null;"

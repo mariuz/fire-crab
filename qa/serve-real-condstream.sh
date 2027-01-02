@@ -171,13 +171,14 @@ raises "5 a CAST item" "SELECT ID FROM ONE WHERE B IN (100, CAST('x' AS INTEGER)
 answers "5 CONTROL a plain list" "SELECT ID FROM P WHERE ID IN (1, 3) ORDER BY ID;"
 answers "5 CONTROL arithmetic items that do not raise" "SELECT ID FROM P WHERE ID IN (1 + 1, 6 / 2) ORDER BY ID;"
 
-echo "--- 6 RECORDED: where the retrieval's keys are not in hand, and the bitmap OR"
+echo "--- 6 RECORDED: where the retrieval's keys are not in hand"
 rec "6 RECORDED through a view (the engine's plan is conditional under it)" \
     "SELECT ID FROM VP WHERE ID = 1 OR 1/0 > 0;" " ID|============|$DZ" ' ID|============| 1|'
 rec "6 RECORDED through a derived table" \
     "SELECT ID FROM (SELECT ID FROM ONE) X WHERE ID = 1 OR 1/0 > 0;" " ID|============|$DZ" ' ID|============| 1|'
-rec "6 RECORDED a bitmap OR fetches only its candidates: ID = 1 OR (1/0 > 0 AND A = 10) never reaches row 2" \
-    "SELECT ID FROM P WHERE ID = 1 OR (1/0 > 0 AND A = 10);" ' ID|============| 1|' " ID|============|$DZ"
+# (an index serves both sides since v0.5.105, crates/exe/src/bands.rs)
+answers "6 a bitmap OR fetches only its candidates: ID = 1 OR (1/0 > 0 AND A = 10) never reaches row 2" \
+    "SELECT ID FROM P WHERE ID = 1 OR (1/0 > 0 AND A = 10);"
 
 echo "--- panic check"
 ran=$((ran + 1))

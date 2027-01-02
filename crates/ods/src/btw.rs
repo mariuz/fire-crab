@@ -703,6 +703,118 @@ pub fn desc_compound_leading_band(first: &KeySeg<'_>, total: usize, unique: bool
     Some((lo, out))
 }
 
+/// What the segment behind the equal ones is held to ([key_band]).
+pub enum Next<'a> {
+    Nothing,
+    /// from, to: a bound of NULL is none. `holds`: whether each is in it,
+    /// asked of an index of one segment only
+    Range { itype: u16, scale: i8, charset: u8, from: &'a Value, to: &'a Value, holds: (bool, bool) },
+    /// a text key's first bytes
+    Starts(&'a [u8]),
+}
+
+/// A bound of a band, and whether it is in it.
+pub type Bound = Option<(Vec<u8>, bool)>;
+
+/// The band of an index's keys whose first segments equal `equal` and whose
+/// next is held to `next`, as [btr::lookup_range] walks it. It may hold more:
+/// behind others an exclusive bound is taken as an inclusive one, and NULLs come before a
+/// range without a lower bound - the condition decides each row.
+///
+/// A segment's bytes stand in groups of four behind the number of segments
+/// left, the last filled with zeros where another segment follows; a NULL has
+/// none in an ascending key. So the keys of one value are followed by a
+/// smaller number, those of a longer one by the same.
+pub fn key_band(equal: &[KeySeg<'_>], next: Next<'_>, total: usize, descending: bool, unique: bool) -> Option<(Bound, Bound)> {
+    if total == 0 || total > 16 || equal.len() > total || equal.len() == total && !matches!(next, Next::Nothing) {
+        return None;
+    }
+    let n = equal.len();
+    if n == total {
+        let (k, _) = build_index_key(equal, descending, unique)?;
+        return Some((Some((k.clone(), true)), Some((k, true))));
+    }
+    // one segment's groups, the last left open
+    let put = |out: &mut Vec<u8>, bytes: &[u8], left: usize| {
+        for group in bytes.chunks(STUFF_COUNT) {
+            if total > 1 {
+                out.push(left as u8);
+            }
+            out.extend_from_slice(group);
+        }
+    };
+    let fill = |out: &mut Vec<u8>, bytes: &[u8]| {
+        if total > 1 && bytes.len() % STUFF_COUNT != 0 {
+            out.resize(out.len() + STUFF_COUNT - bytes.len() % STUFF_COUNT, 0);
+        }
+    };
+    let mut head = Vec::new();
+    for (k, s) in equal.iter().enumerate() {
+        let bytes = compress_seg(s.itype, s.value, s.scale, s.charset, descending, unique)?;
+        put(&mut head, &bytes, total - k);
+        fill(&mut head, &bytes);
+    }
+    let left = total - n;
+    // ascending: from `lo` on, and before `hi`
+    let behind_head = (n > 0).then(|| {
+        let mut h = head.clone();
+        h.push(left as u8 + 1);
+        h
+    });
+    let (mut lo, mut hi, mut lo_in, mut hi_in) = ((n > 0).then(|| head.clone()), behind_head, true, false);
+    match next {
+        Next::Nothing => {}
+        Next::Starts(p) => {
+            if p.is_empty() || descending && needs_escape(p) {
+                return None;
+            }
+            let mut from = head.clone();
+            put(&mut from, p, left);
+            let mut to = from.clone();
+            while to.last() == Some(&0xFF) {
+                to.pop();
+            }
+            *to.last_mut()? += 1;
+            (lo, hi) = (Some(from), Some(to));
+        }
+        Next::Range { itype, scale, charset, from, to, holds } => {
+            let of = |value: &Value| compress_seg(itype, value, scale, charset, descending, unique);
+            if !matches!(from, Value::Null) {
+                let mut k = head.clone();
+                put(&mut k, &of(from)?, left);
+                lo = Some(k);
+                lo_in = holds.0 || total > 1;
+            }
+            if !matches!(to, Value::Null) {
+                let bytes = of(to)?;
+                let mut k = head;
+                put(&mut k, &bytes, left);
+                if total > 1 {
+                    fill(&mut k, &bytes);
+                    k.push(left as u8);
+                } else {
+                    hi_in = holds.1;
+                }
+                hi = Some(k);
+            }
+        }
+    }
+    if !descending {
+        return Some((lo.map(|k| (k, lo_in)), hi.map(|k| (k, hi_in))));
+    }
+    // the complement turns the order round; a shorter key is filled with FF
+    // there ([key_cmp_desc]), which is the zeros it is filled with here
+    let turned = |k: Vec<u8>| k.into_iter().map(|b| !b).collect::<Vec<u8>>();
+    Some((hi.map(|k| (turned(k), hi_in)), lo.map(|k| (turned(k), lo_in))))
+}
+
+/// The selectivity the index root keeps per segment.
+pub fn segment_selectivities(file: &crate::Image, page_size: usize, rel: u16, index_id: u8, count: usize) -> Option<Vec<f32>> {
+    let page = crate::page_at(file, page_size, file.root_page(rel)? as u32)?;
+    let desc_off = u16_at(page, 24 + index_id as usize * 24 + 16) as usize;
+    (0..count).map(|i| page.get(desc_off + i * 8 + 4..desc_off + i * 8 + 8).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))).collect()
+}
+
 /// [icu_equal_band] for the LEADING segment of a compound index: every
 /// key of that segment's equal values, whatever the others hold. Where the
 /// sort key says more than the equality, the keys that begin with the base
@@ -2015,6 +2127,80 @@ pub fn index_segments(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [key_band] over the keys of every combination of a few values: it has
+    /// those the condition takes, and of the others only what its comment
+    /// says.
+    #[test]
+    fn a_band_has_the_keys_of_its_condition() {
+        let ints = [Value::Null, Value::Int(-300), Value::Int(-1), Value::Int(0), Value::Int(1), Value::Int(2), Value::Int(255), Value::Int(70000)];
+        let texts = [Value::Null, Value::Text("".into()), Value::Text("a".into()), Value::Text("ab".into()), Value::Text("abcd".into()), Value::Text("abcde".into()), Value::Text("b".into())];
+        fn int(value: &Value) -> KeySeg<'_> {
+            KeySeg { itype: IDX_NUMERIC, value, scale: 0, charset: 0 }
+        }
+        fn text(value: &Value) -> KeySeg<'_> {
+            KeySeg { itype: IDX_STRING, value, scale: 0, charset: 0 }
+        }
+        let mut rows = Vec::new();
+        for x in &texts {
+            for y in &ints {
+                rows.extend(texts.iter().map(|z| (x, y, z)));
+            }
+        }
+        let within = |k: &[u8], (lo, hi): &(Bound, Bound), desc: bool| {
+            let cmp = |a: &[u8], b: &[u8]| if desc { key_cmp_desc(a, b) } else { a.cmp(b) };
+            lo.as_ref().is_none_or(|(b, i)| cmp(k, b).is_gt() || *i && cmp(k, b).is_eq()) && hi.as_ref().is_none_or(|(b, i)| cmp(k, b).is_lt() || *i && cmp(k, b).is_eq())
+        };
+        let n = |v: &Value| match v {
+            Value::Int(n) => Some(*n),
+            _ => None,
+        };
+        let s = |v: &Value| match v {
+            Value::Text(t) => Some(t.clone()),
+            _ => None,
+        };
+        let same = |a: &Value, b: &Value| n(a) == n(b) && s(a) == s(b);
+        for desc in [false, true] {
+            let key = |a: &Value, b: &Value, c: &Value| build_index_key(&[text(a), int(b), text(c)], desc, false).unwrap().0;
+            for a in &texts {
+                for lo in &ints {
+                    // (a, b) equal, then b in a range, then c starting
+                    let one = key_band(&[text(a)], Next::Nothing, 3, desc, false).unwrap();
+                    let two = key_band(&[text(a), int(lo)], Next::Nothing, 3, desc, false).unwrap();
+                    let starts = key_band(&[text(a), int(lo)], Next::Starts(b"ab"), 3, desc, false).unwrap();
+                    for &(x, y, z) in &rows {
+                        let k = key(x, y, z);
+                        let first = same(x, a);
+                        assert!(within(&k, &one, desc) || !same(x, a), "{x:?} {y:?} {z:?} / {a:?} desc {desc}");
+                        assert!(!within(&k, &one, desc) || first, "{x:?} {y:?} {z:?} / {a:?} desc {desc}");
+                        assert!(within(&k, &two, desc) || !(same(x, a) && same(y, lo)));
+                        assert!(!within(&k, &two, desc) || first && same(y, lo), "{x:?} {y:?} {z:?} / {a:?} {lo:?} desc {desc}");
+                        let ab = s(z).is_some_and(|t| t.starts_with("ab"));
+                        assert_eq!(within(&k, &starts, desc), first && same(y, lo) && ab, "{x:?} {y:?} {z:?} / {a:?} {lo:?} desc {desc}");
+                        for hi in &ints {
+                            let range = key_band(&[text(a)], Next::Range { itype: IDX_NUMERIC, scale: 0, charset: 0, from: lo, to: hi, holds: (true, true) }, 3, desc, false).unwrap();
+                            let holds = n(y).map_or(n(lo).is_none(), |y| n(lo).is_none_or(|l| y >= l) && n(hi).is_none_or(|h| y <= h));
+                            assert!(within(&k, &range, desc) || !(same(x, a) && n(y).is_some() && holds), "{x:?} {y:?} / {a:?} {lo:?}..{hi:?} desc {desc}");
+                            assert!(!within(&k, &range, desc) || first && holds, "{x:?} {y:?} / {a:?} {lo:?}..{hi:?} desc {desc}");
+                        }
+                    }
+                }
+            }
+            for lo in &ints {
+                for hi in &ints {
+                    let range = key_band(&[], Next::Range { itype: IDX_NUMERIC, scale: 0, charset: 0, from: lo, to: hi, holds: (true, true) }, 1, desc, false).unwrap();
+                    for y in &ints {
+                        let k = build_index_key(&[int(y)], desc, false).unwrap().0;
+                        let holds = n(y).map_or(n(lo).is_none(), |y| n(lo).is_none_or(|l| y >= l) && n(hi).is_none_or(|h| y <= h));
+                        assert_eq!(within(&k, &range, desc), holds, "{y:?} {lo:?}..{hi:?} desc {desc}");
+                        let open = key_band(&[], Next::Range { itype: IDX_NUMERIC, scale: 0, charset: 0, from: lo, to: hi, holds: (false, false) }, 1, desc, false).unwrap();
+                        let ends = n(y).is_some() && (n(y) == n(lo) || n(y) == n(hi));
+                        assert_eq!(within(&k, &open, desc), holds && !ends, "{y:?} {lo:?}..{hi:?} open, desc {desc}");
+                    }
+                }
+            }
+        }
+    }
 
     /// The leaf laid out in one pass is, byte for byte, the leaf decoded,
     /// inserted into and encoded - through splits, both directions, keys

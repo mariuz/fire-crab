@@ -21728,7 +21728,15 @@ fn compile_computed_in(sql: &str, table: &str) -> Option<Vec<u8>> {
 /// shape [compile_computed] gives an expression index (measured on 2196:
 /// `WHERE S = 'active'` stores 05 2F 17 00 01 'S' 15 0F 00 00 06 00
 /// 'active' 4C).
-pub fn compile_index_condition(sql: &str) -> Option<Vec<u8>> {
+/// `booleans`: the table's BOOLEAN columns, each a condition by itself.
+pub fn compile_index_condition(sql: &str, booleans: &[String]) -> Option<Vec<u8>> {
+    TYPING.with(|t| *t.borrow_mut() = Typing { value: None, cols: booleans.iter().map(|n| (n.clone(), Dsc::Boolean)).collect() });
+    let r = compile_index_condition_inner(sql);
+    TYPING.with(|t| *t.borrow_mut() = Typing::default());
+    r
+}
+
+fn compile_index_condition_inner(sql: &str) -> Option<Vec<u8>> {
     let toks = lex(sql.trim().trim_end_matches(';'))?;
     let mut p = P {
         t: &toks,
