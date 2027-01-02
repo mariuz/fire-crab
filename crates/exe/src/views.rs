@@ -574,7 +574,7 @@ impl Walk for Columns {
 }
 
 pub(crate) fn reader(b: &[u8]) -> P<'_> {
-    P { cursors: Vec::new(), calls: Vec::new(), b, i: 0, long_literals: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, recursing: false, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names: None, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Unnamed, locals: crate::local::Locals::new() }
+    P { cursors: Vec::new(), calls: Vec::new(), b, i: 0, long_literals: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, recursing: false, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names: None, rule: None, wide: false, foreign: false, tells: false, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Unnamed, locals: crate::local::Locals::new() }
 }
 
 impl<'a> Expander<'a> {
@@ -764,6 +764,27 @@ pub(crate) fn relations_read(body: &Stmt) -> Vec<String> {
     w.0.sort();
     w.0.dedup();
     w.0
+}
+
+/// ...and those it writes.
+pub(crate) fn relations_named(body: &Stmt) -> Vec<String> {
+    struct Named(Read);
+    impl Walk for Named {
+        fn stream(&mut self, s: &mut Stream) {
+            self.0.stream(s);
+        }
+        fn side(&mut self, s: &mut JoinSource) {
+            self.0.side(s);
+        }
+        fn target(&mut self, relation: &str) {
+            self.0 .0.push(relation.trim_end().to_string());
+        }
+    }
+    let mut w = Named(Read(Vec::new()));
+    stmt(&mut w, &mut body.clone());
+    w.0 .0.sort();
+    w.0 .0.dedup();
+    w.0 .0
 }
 
 /// ...and those of one query.

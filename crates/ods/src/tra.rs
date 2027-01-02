@@ -269,12 +269,12 @@ pub fn make_no_differences(mut length: usize) -> Option<Vec<u8>> {
 /// flips every one of them, and one that rolls a window back flips
 /// only that window's.
 ///
-/// Order does not matter and the sets are tiny (one per open window),
-/// so this is a `Vec` and the test is a linear scan - a `HashSet` here
-/// costs more than it saves, and this is on the per-record path.
+/// Order does not matter. A statement whose triggers write takes an id for
+/// each row, one after the other, so the set is kept as the ranges they make
+/// ([IdSet]): a list of them was looked through for every one.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OwnTx {
-    ids: Vec<u64>,
+    ids: IdSet,
     /// THE CATALOG READER'S RULE: every ACTIVE transaction's rows count.
     /// A DDL statement's catalog rows carry the user transaction's id
     /// now, and the readers that resolve names, formats and columns
@@ -288,15 +288,71 @@ pub struct OwnTx {
     any_active: bool,
 }
 
+/// Numbers as the ranges they make, ascending and apart.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IdSet(Vec<(u64, u64)>);
+
+impl IdSet {
+    pub fn insert(&mut self, id: u64) {
+        self.add(id, id);
+    }
+
+    fn add(&mut self, mut from: u64, mut to: u64) {
+        // those that touch it become one with it
+        let at = self.0.partition_point(|r| r.1 < from.saturating_sub(1));
+        let end = at + self.0[at..].partition_point(|r| r.0 <= to.saturating_add(1));
+        if at < end {
+            from = from.min(self.0[at].0);
+            to = to.max(self.0[end - 1].1);
+        }
+        self.0.splice(at..end, [(from, to)]);
+    }
+
+    pub fn join(&mut self, other: &IdSet) {
+        for r in &other.0 {
+            self.add(r.0, r.1);
+        }
+    }
+
+    pub fn contains(&self, id: u64) -> bool {
+        let at = self.0.partition_point(|r| r.1 < id);
+        self.0.get(at).is_some_and(|r| r.0 <= id)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// None above `last` stays.
+    pub fn cut(&mut self, last: u64) {
+        self.0.retain(|r| r.0 <= last);
+        if let Some(r) = self.0.last_mut() {
+            r.1 = r.1.min(last);
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = u64> + '_ {
+        self.0.iter().flat_map(|r| r.0..=r.1)
+    }
+}
+
+impl FromIterator<u64> for IdSet {
+    fn from_iter<I: IntoIterator<Item = u64>>(ids: I) -> IdSet {
+        let mut set = IdSet::default();
+        ids.into_iter().for_each(|id| set.insert(id));
+        set
+    }
+}
+
 impl OwnTx {
     /// The committed-only walk: a reader with no transaction of its
     /// own, which is what a tool reading a quiet file is.
     pub fn none() -> OwnTx {
-        OwnTx { ids: Vec::new(), any_active: false }
+        OwnTx { ids: IdSet::default(), any_active: false }
     }
 
     pub fn one(id: u64) -> OwnTx {
-        OwnTx { ids: vec![id], any_active: false }
+        OwnTx::of([id])
     }
 
     pub fn of<I: IntoIterator<Item = u64>>(ids: I) -> OwnTx {
@@ -305,7 +361,7 @@ impl OwnTx {
 
     /// The catalog reader's walk - see `any_active`.
     pub fn catalog() -> OwnTx {
-        OwnTx { ids: Vec::new(), any_active: true }
+        OwnTx { ids: IdSet::default(), any_active: true }
     }
 
     /// A reader with a transaction of its own and the owner-only rule:
@@ -314,13 +370,15 @@ impl OwnTx {
     /// (Attachment::getMetaTransaction impersonates the user
     /// transaction's number).
     pub fn owner(ids: Vec<u64>) -> OwnTx {
-        OwnTx { ids, any_active: false }
+        OwnTx::of(ids)
     }
 
     pub fn push(&mut self, id: u64) {
-        if !self.contains(id) {
-            self.ids.push(id);
-        }
+        self.ids.insert(id);
+    }
+
+    pub fn join(&mut self, ids: &IdSet) {
+        self.ids.join(ids);
     }
 
     pub fn contains(&self, id: u64) -> bool {
@@ -330,7 +388,7 @@ impl OwnTx {
     }
 
     pub(crate) fn has(&self, id: u64) -> bool {
-        self.ids.contains(&id)
+        self.ids.contains(id)
     }
 
     /// The catalog reader's rule (`any_active`)?
@@ -343,9 +401,9 @@ impl OwnTx {
         self.ids.is_empty()
     }
 
-    pub fn ids(&self) -> &[u64] {
+    pub fn ids(&self) -> Vec<u64> {
         crate::memo::asked_own_whole();
-        &self.ids
+        self.ids.iter().collect()
     }
 }
 
@@ -956,6 +1014,30 @@ mod tests {
         own.push(9);
         own.push(11);
         assert_eq!(own.ids(), &[7, 9, 11]);
+    }
+
+    #[test]
+    fn an_id_set_is_its_ranges() {
+        // against a plain set, over every order three bits of a seed give
+        let mut seed = 7u64;
+        for _ in 0..200 {
+            let (mut set, mut plain) = (IdSet::default(), std::collections::BTreeSet::new());
+            for _ in 0..40 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let id = (seed >> 40) % 60;
+                set.insert(id);
+                plain.insert(id);
+            }
+            assert!(set.iter().eq(plain.iter().copied()));
+            assert!((0..62).all(|i| set.contains(i) == plain.contains(&i)));
+            assert!(set.0.windows(2).all(|w| w[0].1 + 1 < w[1].0), "{:?}", set);
+            let other: IdSet = (20..30).chain([45]).collect();
+            set.join(&other);
+            plain.extend((20..30).chain([45]));
+            assert!(set.iter().eq(plain.iter().copied()));
+            set.cut(25);
+            assert!(set.iter().eq(plain.iter().copied().filter(|i| *i <= 25)));
+        }
     }
 
     #[test]

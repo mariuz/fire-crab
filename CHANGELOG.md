@@ -113,7 +113,9 @@ v0.5.99 (2027-01-01) parameters and variables of domains compiled and checked, p
 v0.5.100 (2027-01-01) arguments by name, selects and computed columns of any shape, faster DDL,
 v0.5.101 (2027-01-01) the national collations,
 v0.5.102 (2027-01-01) collations of domains, computed columns and views, collated sorts and joins by weights,
-v0.5.103 (2027-01-02) temporary tables declared in routines. The full per-increment record is the git
+v0.5.103 (2027-01-02) temporary tables declared in routines,
+v0.5.104 (2027-01-02) text outside ASCII and RDB$ERROR in compiled routines, statements with triggers that write in
+linear time. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -221,6 +223,22 @@ The upstream suite: 1271 of 2893.
 - Over the 300 generated FULL joins, 186 explained trees are the engine's
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
+
+## 2027-01-02 — text outside ASCII and RDB$ERROR in compiled routines (`ods`, `dsql`, `exe`, `wire`)
+
+- **Faster**: a statement over a table whose triggers write took time by the square of its rows: `INSERT .. SELECT` of
+  4,000 rows with one such trigger 16.7 s, now 0.5 s (the engine 1.0), and 64,000 rows 8.8 s (the engine over 50). The
+  transaction's ids, one for each row, are kept as ranges instead of a list read through for every one.
+- **Faster**: a stored function called from a routine is found and set up once: a million calls 1.1 s, with arguments
+  1.25 (1.5 and 1.8 before; the engine 1.4 and 1.2).
+- **Fixed**: a trigger's BLR has its string literals in the attachment's character set, as the engine's (it had them in NONE).
+- **Converted**: text outside ASCII in compiled bodies - literals, parameters, widths, UPPER and LOWER, comparisons - where
+  all of a request is UTF8. Where several sets meet, it is refused as before.
+- **Converted**: `RDB$ERROR(GDSCODE | SQLCODE | SQLSTATE | EXCEPTION | MESSAGE)`, the message with every place the error
+  came through; `CONTAINING`, `LIKE .. ESCAPE`, `SIMILAR TO` and `TRIM(<text> FROM ..)` in compiled bodies.
+- **Converted**: a compiled routine writes a table whose triggers raise exceptions; an error names the trigger and its
+  line, then the routines around it. One raised again by a handler (`EXCEPTION;`) has both stacks at any depth.
+- Gate: `bodytext`.
 
 ## v0.5.103 — 2027-01-02
 

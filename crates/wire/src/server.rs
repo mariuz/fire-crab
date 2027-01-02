@@ -6158,8 +6158,9 @@ impl Database {
     fn own_tx(&self) -> fire_crab_ods::tra::OwnTx {
         let mut own = fire_crab_ods::tra::OwnTx::none();
         for w in self.windows.iter().rev() {
-            for id in w.ids() {
-                own.push(u64::from(id));
+            own.join(&w.folded);
+            if let Some(tx) = w.tx {
+                own.push(u64::from(tx));
             }
             if w.kind == WindowKind::Autonomous {
                 return own;
@@ -6176,9 +6177,7 @@ impl Database {
     /// adopted, a window opened or closed) - a body that creates a table
     /// and then reads it inside one statement must see its own row
     fn refresh_reader_view(&self) {
-        fire_crab_ods::tra::set_reader_view(Some(fire_crab_ods::tra::OwnTx::owner(
-            self.own_tx().ids().to_vec(),
-        )));
+        fire_crab_ods::tra::set_reader_view(Some(self.own_tx()));
         set_blob_source(Some(self));
     }
 
@@ -7029,7 +7028,7 @@ impl Database {
             if w.tx.is_some_and(|tx| next < u64::from(tx)) {
                 w.tx = None;
             }
-            w.folded.retain(|id| u64::from(*id) <= next);
+            w.folded.cut(next);
         }
         self.nested_tx.retain(|id| u64::from(*id) <= next);
     }
@@ -7175,7 +7174,7 @@ struct UndoWindow {
     /// the ids of inner windows that CLOSED SUCCESSFULLY inside this
     /// one: their rows are uncommitted work still, so they are counted
     /// as this reader's own and killed with this window if it is undone
-    folded: Vec<u32>,
+    folded: fire_crab_ods::tra::IdSet,
     /// what the DDL run inside this window wrote that no transaction
     /// state takes back - undone by hand if the window is undone, folded
     /// into the parent if it closes well ([fire_crab_ods::DdlResidue])
@@ -7191,15 +7190,22 @@ impl UndoWindow {
             gen: GenWindow::default(),
             kind,
             tx: None,
-            folded: Vec::new(),
+            folded: Default::default(),
             residue: Vec::new(),
             deferred: Vec::new(),
         }
     }
 
+    fn fold_into(&self, ids: &mut fire_crab_ods::tra::IdSet) {
+        ids.join(&self.folded);
+        if let Some(tx) = self.tx {
+            ids.insert(u64::from(tx));
+        }
+    }
+
     /// every id this window is answerable for
     fn ids(&self) -> impl Iterator<Item = u32> + '_ {
-        self.tx.into_iter().chain(self.folded.iter().copied())
+        self.tx.into_iter().chain(self.folded.iter().map(|id| id as u32))
     }
 }
 
@@ -7373,12 +7379,12 @@ fn undo_window_unwind(database: &mut Option<Database>, mark: usize, undone: bool
     // ascending is chronological: an inner window is opened after every
     // write its parent had already made, and is closed before the next
     let mut merged = GenWindow::default();
-    let mut ids: Vec<u32> = Vec::new();
+    let mut ids = fire_crab_ods::tra::IdSet::default();
     let mut residue: Vec<fire_crab_ods::DdlResidue> = Vec::new();
     let mut deferred: Vec<fire_crab_ods::DdlDeferred> = Vec::new();
     for w in inner {
         if w.kind != WindowKind::Autonomous {
-            ids.extend(w.ids());
+            w.fold_into(&mut ids);
         }
         for (k, v) in w.gen.draw {
             merged.draw.insert(k, v);
@@ -7389,7 +7395,7 @@ fn undo_window_unwind(database: &mut Option<Database>, mark: usize, undone: bool
     }
     if undone {
         if mark > 0 {
-            kill_window_ids(db, &ids);
+            kill_window_ids(db, &ids.iter().map(|id| id as u32).collect::<Vec<_>>());
         }
         // the DDL's settled residue goes by hand, its deferred work
         // goes nowhere (Savepoint.cpp:459 DFW_delete_deferred)
@@ -7409,7 +7415,7 @@ fn undo_window_unwind(database: &mut Option<Database>, mark: usize, undone: bool
     match db.windows.last_mut() {
         Some(parent) => {
             if !undone {
-                parent.folded.extend(ids);
+                parent.folded.join(&ids);
                 parent.residue.extend(residue);
                 parent.deferred.extend(deferred);
             }
@@ -7453,7 +7459,7 @@ fn undo_window_collapse(database: &mut Option<Database>, idx: usize) {
     let parent = &mut db.windows[idx - 1];
     // its rows keep counting and are committed with the transaction, so
     // the ids go up with the generator record
-    parent.folded.extend(w.ids());
+    w.fold_into(&mut parent.folded);
     parent.residue.extend(w.residue);
     parent.deferred.extend(w.deferred);
     for (k, v) in w.gen.draw {
@@ -19260,6 +19266,31 @@ pub(crate) fn sim_compile(pattern: &str, esc: Option<char>) -> Option<SimRe> {
     sim_compile_err(pattern, esc).ok()
 }
 
+/// What the BLR executor asks of this server's patterns ([fire_crab_exe::SEARCH]).
+fn search_for_exe(like: bool, value: &str, pattern: &str, escape: Option<char>) -> Option<bool> {
+    thread_local! {
+        /// the pattern of the rows before this one
+        static LAST: std::cell::RefCell<Option<(String, Option<char>, SimRe)>> = const { std::cell::RefCell::new(None) };
+    }
+    if like {
+        // (an escape before anything but a wildcard or itself is an error)
+        let mut chars = pattern.chars();
+        while let Some(c) = chars.next() {
+            if Some(c) == escape && !chars.next().is_some_and(|n| n == '%' || n == '_' || Some(n) == escape) {
+                return None;
+            }
+        }
+        return Some(like_match(value, pattern, escape));
+    }
+    LAST.with(|l| {
+        let mut l = l.borrow_mut();
+        if !l.as_ref().is_some_and(|(p, e, _)| p == pattern && *e == escape) {
+            *l = Some((pattern.to_string(), escape, sim_compile(pattern, escape)?));
+        }
+        l.as_ref().map(|(_, _, re)| sim_match(re, value))
+    })
+}
+
 thread_local! {
     /// Set by the SIMILAR parser when it stops at an ESCAPE before a
     /// character that is neither special nor the escape itself - the one
@@ -24363,8 +24394,8 @@ fn trigger_blr_runs(db: &Database, table: &str, blr: &[u8]) -> bool {
     };
     match fire_crab_exe::parse_trigger_in(&db.bytes(), db.page_size, blr, &[]) {
         Ok(t) if t.uses_generators => false,
-        Ok(_) => {
-            !blr_has_non_ascii_literal(blr)
+        Ok(t) => {
+            (!t.wide || fire_crab_exe::trigger_of_one_set(&db.bytes(), db.page_size, table, &t))
                 && !blr_reads_collated_relation(db, blr)
                 && !db.relation_meta(table).is_some_and(|m| collated(&m))
         }
@@ -34464,11 +34495,11 @@ fn plan_create_trigger_dsql(sql: &str, db: &Option<Database>) -> Option<(Plan, V
     let cs = db_default_charset(&dbr.bytes(), dbr.page_size);
     fire_crab_dsql::set_default_charset(cs as u16, fire_crab_ods::intl::bytes_per_char(cs) as u16);
     fire_crab_dsql::set_trigger_functions(plain_function_arities(db));
-    let blr = with_client_text(0, || if db_trigger {
+    let blr = with_client_text(0, || with_attachment_literals(|| if db_trigger {
         fire_crab_dsql::compile_db_trigger(&synth)
     } else {
         fire_crab_dsql::compile_trigger(&synth)
-    });
+    }));
     fire_crab_dsql::set_default_charset(0, 1);
     fire_crab_dsql::set_catalog(Vec::new());
     fire_crab_dsql::set_trigger_functions(Vec::new());
@@ -45723,6 +45754,7 @@ fn arm_interrupts(s: &TcpStream, dec: &Option<Rc4>, db: Option<&Database>) {
         false => CURRENT_USER_NAME.with(|u| u.borrow().clone()),
     });
     fire_crab_exe::set_error_identity(exe_identity);
+    fire_crab_exe::set_error_texts(exe_error_text);
     fire_crab_exe::set_context_functions(exe_context_function);
 }
 
@@ -144893,44 +144925,61 @@ impl DebugMap {
     /// it left, innermost first, then the body (`frame`: `At procedure
     /// "PUBLIC"."P"`) at the statement it had begun.
     fn place(&self, e: EvalErr, at: Option<u32>, frame: &str) -> EvalErr {
+        self.place_by(fire_crab_exe::take_sub_trail(), e, at, frame)
+    }
+
+    /// ...with the routines it came through in hand.
+    fn place_by(&self, trail: fire_crab_exe::SubTrail, e: EvalErr, at: Option<u32>, frame: &str) -> EvalErr {
         let find = |list: &[(usize, usize, usize)], at: Option<u32>| at.and_then(|at| list.iter().find(|p| p.2 as u32 == at).map(|p| (p.0, p.1)));
-        let mut e = e;
-        let mut again = Vec::new();
         // a parameter's check comes before the first statement: the routine is
         // named without a line
-        let mut before = matches!(e, EvalErr::NotValidVar { .. });
-        for fire_crab_exe::Left { function, name, at, place } in fire_crab_exe::take_sub_trail() {
-            if let Some(stored) = name.strip_prefix(fire_crab_exe::IN_STORED) {
-                let known = self.nested.iter().find(|(f, n, _)| *f == function && *n == name).and_then(|m| find(&m.2, at));
-                let kind = if function { "function" } else { "procedure" };
-                match known.or(place.map(|(line, col)| (line as usize, col as usize))) {
-                    Some((line, col)) => e = wrap_at_procedure(e, vec![format!("At {} {} line: {}, col: {}", kind, quoted_qualified_pkg(stored), line, col)]),
-                    None if before && at.is_none() => e = wrap_at_procedure(e, vec![format!("At {} {}", kind, quoted_qualified_pkg(stored))]),
-                    None => PLACE_LOST.with(|p| p.set(true)),
+        let before = matches!(e, EvalErr::NotValidVar { .. });
+        let line_of = |l: &fire_crab_exe::Left, before: bool| -> Option<String> {
+            let kind = if l.function { "function" } else { "procedure" };
+            let known = self.nested.iter().find(|(f, n, _)| *f == l.function && *n == l.name).and_then(|m| find(&m.2, l.at));
+            let given = || l.place.map(|(line, col)| (line as usize, col as usize));
+            let (what, place, stored) = if l.name.is_empty() {
+                (frame.to_string(), find(&self.own, l.at), false)
+            } else if let Some(trigger) = l.name.strip_prefix(fire_crab_exe::OF_TRIGGER) {
+                (format!("At trigger {}", quoted_qualified(trigger)), given(), true)
+            } else if let Some(stored) = l.name.strip_prefix(fire_crab_exe::IN_STORED) {
+                (format!("At {} {}", kind, quoted_qualified_pkg(stored)), known.or_else(given), true)
+            } else {
+                (format!("At sub {} \"{}\"", kind, l.name), known, false)
+            };
+            match place {
+                Some((line, col)) => Some(format!("{} line: {}, col: {}", what, line, col)),
+                None if before && l.at.is_none() => Some(what).filter(|w| !w.is_empty()),
+                None => {
+                    if stored {
+                        PLACE_LOST.with(|p| p.set(true));
+                    }
+                    None
                 }
-                before = false;
-                continue;
             }
-            // raised in the body itself, and again by its handler
-            if name.is_empty() {
-                again.extend(find(&self.own, at).map(|(line, col)| format!("{} line: {}, col: {}", frame, line, col)));
-                continue;
+        };
+        let mut trail = trail;
+        trail.push(fire_crab_exe::Left { function: false, name: String::new(), at, place: None, again: false });
+        // each raise has the whole stack, the callers at where they stood
+        // then: a routine that caught the error is at its handler only in
+        // the stack of its own raise
+        let raises: Vec<usize> = std::iter::once(0).chain((0..trail.len()).filter(|i| trail[*i].again).map(|i| i + 1)).collect();
+        let stacks = raises.into_iter().filter_map(|from| {
+            let mut lines = Vec::new();
+            let mut i = from;
+            while let Some(l) = trail.get(i) {
+                lines.extend(line_of(l, before && i == 0));
+                i += if l.again { 2 } else { 1 };
             }
-            let here = self.nested.iter().find(|(f, n, _)| *f == function && *n == name).and_then(|m| find(&m.2, at));
-            let kind = if function { "function" } else { "procedure" };
-            if before && at.is_none() {
-                e = wrap_at_procedure(e, vec![format!("At sub {} \"{}\"", kind, name)]);
-            }
-            before = false;
-            if let Some((line, col)) = here {
-                e = wrap_at_procedure(e, vec![format!("At sub {} \"{}\" line: {}, col: {}", kind, name, line, col)]);
-            }
+            (!lines.is_empty()).then(|| lines.join("\n"))
+        });
+        let mut stacks: Vec<String> = stacks.collect();
+        // (a CHECK's own trigger begins the first)
+        if matches!(e, EvalErr::CheckViolation { trigger: Some(_), .. }) && stacks.len() > 1 {
+            let later = stacks.split_off(1);
+            return EvalErr::AtProcedure { inner: wrap_at_procedure(e, stacks).into(), at: later };
         }
-        again.extend(find(&self.own, at).map(|(line, col)| format!("{} line: {}, col: {}", frame, line, col)));
-        if before && at.is_none() && !frame.is_empty() {
-            again.push(frame.to_string());
-        }
-        wrap_at_procedure(e, again)
+        wrap_at_procedure(e, stacks)
     }
 }
 
@@ -154427,7 +154476,7 @@ fn runtime_with_position_rows(
         let sends = fire_crab_exe::take_interrupted_sends();
         let rows = database.as_ref().and_then(|db| {
             let blr = fire_crab_exe::procedure_blr(&db.bytes(), db.page_size, name).ok()?;
-            let req = fire_crab_exe::parse_in(&db.bytes(), db.page_size, &blr, true, fire_crab_exe::Body::Stored(false, name)).ok()?;
+            let req = body_seen_through(db, fire_crab_exe::parse_in(&db.bytes(), db.page_size, &blr, true, fire_crab_exe::Body::Stored(false, name))).ok()?;
             match proc_blr_outcome(db, name, &req, sends) {
                 BlrProcOutcome::Rows(rows, _) => Some(rows),
                 _ => None,
@@ -154519,7 +154568,39 @@ fn body_seen_through(db: &Database, parsed: Result<fire_crab_exe::Request, Strin
         req.uses_generators = true;
         req.only_here = true;
     }
+    fire_crab_exe::settle_text(&db.bytes(), db.page_size, &mut req);
+    // (the strings it would be answered are right among texts of one set)
+    if !req.one_set && req.subs.iter().any(|s| s.name.starts_with(fire_crab_exe::IN_STORED) && s.request.wide) {
+        return Err("a procedure called with text that is not ASCII, of several sets".into());
+    }
     Ok(req)
+}
+
+/// Is this request right about text outside ASCII for the attachment
+/// ([fire_crab_exe::Request::one_set]): all of it, and the client's, of UTF8?
+fn one_set_here(req: &fire_crab_exe::Request) -> bool {
+    req.one_set && utf8_attached()
+}
+
+fn utf8_attached() -> bool {
+    CURRENT_ATT_CS.with(|c| c.get()) == fire_crab_ods::intl::CS_UTF8
+}
+
+/// [one_set_here] of a stored procedure.
+fn procedure_of_one_set(db: &Database, name: &str, blr: &[u8]) -> bool {
+    utf8_attached()
+        && *db.meta_memo("proc-one-set", name, || {
+            let parsed = fire_crab_exe::parse_in(&db.bytes(), db.page_size, blr, true, fire_crab_exe::Body::Stored(false, name));
+            let seen = body_seen_through(db, parsed);
+            if trace_on() {
+                match &seen {
+                    Ok(r) if !r.one_set => eprintln!("[srv] {}: text that is not ASCII, of several sets", name),
+                    Err(e) => eprintln!("[srv] {}: text that is not ASCII, in a body not read: {}", name, e),
+                    _ => {}
+                }
+            }
+            seen.is_ok_and(|r| r.one_set)
+        })
 }
 
 /// A stored procedure as a body that calls it runs it: as one of its own
@@ -154530,9 +154611,10 @@ fn procedure_called(db: &Database, name: &str, may_write: bool) -> Result<std::s
     let blr = fire_crab_exe::procedure_blr(&db.bytes(), db.page_size, name)?;
     let meta = load_procedure(db, name).ok_or("a procedure that is not there")?;
     let parsed = if may_write { fire_crab_exe::parse_in(&db.bytes(), db.page_size, &blr, true, fire_crab_exe::Body::Stored(false, name)) } else { fire_crab_exe::parse_in(&db.bytes(), db.page_size, &blr, false, fire_crab_exe::Body::Stored(false, name)) };
-    let request = body_through_views(db, parsed)?;
+    let mut request = body_through_views(db, parsed)?;
+    fire_crab_exe::settle_text(&db.bytes(), db.page_size, &mut request);
     if blr_reads_collated_relation(db, &blr)
-        || blr_has_non_ascii_literal(&blr)
+        || request.wide && !request.one_set
         || meta.ins.iter().chain(&meta.outs).any(|p| p.collated || blob_param(&p.desc))
         || body_declares_collated_slot(Some(db), &meta)
         || !request.subs.is_empty()
@@ -154849,7 +154931,7 @@ fn proc_blr_prepare(db: &Database, name: &str, args: &[Value], lit_ok: bool) -> 
     if *db.meta_memo("blrcoll-proc", name, || blr_reads_collated_relation(db, &blr)) {
         return Err(BlrProcOutcome::Outside); // a COLLATION decides in there
     }
-    if !lit_ok && blr_has_non_ascii_literal(&blr) {
+    if !lit_ok && blr_has_non_ascii_literal(&blr) && !procedure_of_one_set(db, name, &blr) {
         return Err(BlrProcOutcome::Outside);
     }
     // THE SAME BINDING AS THE SOURCE PATH, or the two disagree about
@@ -154874,7 +154956,7 @@ fn proc_blr_prepare(db: &Database, name: &str, args: &[Value], lit_ok: bool) -> 
                 return Err(BlrProcOutcome::Outside);
             }
             match bind_proc_args(name, &meta, &filled, args.len()) {
-                Ok(b) if text_not_ascii(&b, &meta.ins) => return Err(BlrProcOutcome::Outside),
+                Ok(b) if text_not_ascii(&b, &meta.ins) && !procedure_of_one_set(db, name, &blr) => return Err(BlrProcOutcome::Outside),
                 Ok(b) => b,
                 Err(ProcErr { status: Some(ev), .. }) => return Err(BlrProcOutcome::Runtime(ev)),
                 Err(_) => return Err(BlrProcOutcome::Outside),
@@ -154930,6 +155012,7 @@ fn proc_blr_run(db: &Database, name: &str, req: fire_crab_exe::Request, args: &[
     let positions = if place { procedure_debug_map(db, name) } else { Default::default() };
     let positions = positions.with_called(db, &req);
     let marks = positions.mark();
+    let _telling = Telling::of(&req, &positions, &format!("At procedure {}", quoted_qualified_pkg(name)));
     let sends = match exe_read(db, &req, args, first_only, &marks) {
         Ok(s) => s,
         Err((e, at)) => {
@@ -154958,6 +155041,7 @@ fn exe_runtime(e: &str) -> Option<EvalErr> {
         "integer divide by zero" => EvalErr::DivideByZero,
         "integer overflow" => EvalErr::IntegerOverflow,
         fire_crab_exe::TIMED_OUT => timed_out_err(),
+        fire_crab_exe::NOT_TRANSLITERATED => EvalErr::TransliterationFailed,
         fire_crab_exe::SERIES_STEP_ZERO => series_step_zero(),
         fire_crab_exe::INT128_NARROWED => EvalErr::IntegerOverflowArith,
         fire_crab_exe::RANGE_BY_NOT_POSITIVE => EvalErr::Bare(GDS_RANGE_FOR_BY, Vec::new()),
@@ -155000,6 +155084,65 @@ fn exe_known(db: &Database, req: &fire_crab_exe::Request, e: &str) -> Option<Eva
         }),
         None => exe_runtime_write(e).or_else(|| exe_conversion(e)),
     }
+}
+
+thread_local! {
+    /// the places of the body running and its name, for what it asks of an
+    /// error ([exe_error_text])
+    static TELLING: std::cell::RefCell<Option<(DebugMap, String)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// [TELLING], while a body runs that asks.
+struct Telling(Option<Option<(DebugMap, String)>>);
+
+impl Telling {
+    fn of(req: &fire_crab_exe::Request, positions: &DebugMap, frame: &str) -> Telling {
+        let asks = req.tells || req.subs.iter().any(|s| s.request.tells);
+        Telling(asks.then(|| TELLING.with(|t| t.replace(Some((positions.clone(), frame.to_string()))))))
+    }
+}
+
+impl Drop for Telling {
+    fn drop(&mut self) {
+        if let Some(around) = self.0.take() {
+            TELLING.with(|t| *t.borrow_mut() = around);
+        }
+    }
+}
+
+/// What RDB$ERROR(MESSAGE) and (EXCEPTION) answer ([fire_crab_exe::ErrorTexts]):
+/// the status vector's messages, a line each, the places last (`StatusXcp::as_text`).
+fn exe_error_text(e: &str, user: Option<(i64, String)>, trail: Option<fire_crab_exe::SubTrail>) -> Option<String> {
+    let name = fire_crab_exe::user_exception(e).filter(|(_, m)| *m != Some(fire_crab_exe::MESSAGE_NOT_FORMED));
+    let Some(mut trail) = trail else { return Some(fire_crab_ods::names::bare(&quoted_qualified(name?.0)).to_string()) };
+    let known = match (name, user) {
+        (Some((name, own)), Some((number, message))) => {
+            EvalErr::UserException { number, name: quoted_qualified(name), message: own.map_or(message, str::to_string) }
+        }
+        (None, None) => exe_runtime_write(e).or_else(|| exe_conversion(e))?,
+        _ => return None,
+    };
+    let own = trail.pop_if(|l| l.name.is_empty());
+    let lost = PLACE_LOST.with(|p| p.replace(false));
+    let placed = TELLING.with(|t| {
+        let t = t.borrow();
+        let (positions, frame) = t.as_ref()?;
+        let at = own.and_then(|o| o.at);
+        Some(positions.place_by(trail, known, at, if at.is_some() { frame } else { "" }))
+    });
+    if PLACE_LOST.with(|p| p.replace(lost)) {
+        return None;
+    }
+    let mut w = W::default();
+    eval_status_vector(&mut w, &placed?);
+    Some(crate::trace::status_lines(&status_from_wire(&w.buf)).join("\n"))
+}
+
+/// An `EXCEPTION` the executor raised, where it knows its message.
+fn exe_user_exception(db: &Database, e: &str) -> Option<EvalErr> {
+    let (name, own) = fire_crab_exe::user_exception(e).filter(|(_, m)| *m != Some(fire_crab_exe::MESSAGE_NOT_FORMED))?;
+    let (number, message) = exception_identity(db, name)?;
+    Some(EvalErr::UserException { number, name: quoted_qualified(name), message: own.map_or(message, str::to_string) })
 }
 
 /// A string that does not convert, as the executor says it.
@@ -155052,7 +155195,7 @@ fn exe_identity(e: &str) -> Option<fire_crab_exe::Identity> {
         Some((name, _)) => EvalErr::UserException { number: 0, name: name.to_string(), message: String::new() },
         None => match e.strip_prefix(fire_crab_exe::UPDATE_CONFLICT) {
             Some(n) => EvalErr::UpdateConflict(n.parse().ok()?),
-            None => exe_runtime_write(e)?,
+            None => exe_runtime_write(e).or_else(|| exe_conversion(e))?,
         },
     };
     let (codes, sqlcode, state) = eval_identity(&known);
@@ -155115,13 +155258,14 @@ fn blr_outcome(req: &fire_crab_exe::Request, sends: Vec<(u8, Vec<Value>)>, outs:
     // client would be told 5 is 0. Falling back leaves it to the source
     // interpreter, which refuses. The engine's CVT is what closes this
     // properly; until it is converted, a refusal is the honest answer.
+    let one_set = one_set_here(req);
     if rows.iter().chain(std::iter::once(&finals)).any(|r| {
         r.iter().any(|v| matches!(v, Value::Text(_)))
     }) {
         if rows
             .iter()
             .chain(std::iter::once(&finals))
-            .any(|r| text_in_nontext_output(r, outs) || text_not_ascii(r, outs))
+            .any(|r| text_in_nontext_output(r, outs) || !one_set && text_not_ascii(r, outs))
         {
             return BlrProcOutcome::Outside;
         }
@@ -155281,6 +155425,7 @@ fn try_blr_writing(
     let page_size = db.page_size;
     let positions = positions.with_called(db, &req);
     let marks = positions.mark();
+    let _telling = Telling::of(&req, &positions, frame);
     let written = fire_crab_exe::with_read_view(db.own_tx(), db.view_snapshot(), || {
         fire_crab_exe::execute_writing_values(&image, page_size, &req, bound_args, first_only, write_tx, &marks)
     });
@@ -155301,12 +155446,8 @@ fn try_blr_writing(
             // (a CHECK's own trigger is a part of its error)
             let through = e.matches("At trigger ").count() - e.starts_with("Operation violates CHECK constraint ") as usize;
             let direct = (placed || statement) && through == 0;
-            let known = match fire_crab_exe::user_exception(&e).filter(|(_, m)| direct && *m != Some(fire_crab_exe::MESSAGE_NOT_FORMED)) {
-                Some((name, own)) => exception_identity(db, name).map(|(number, message)| EvalErr::UserException {
-                    number,
-                    name: quoted_qualified(name),
-                    message: own.map_or(message, str::to_string),
-                }),
+            let known = match exe_user_exception(db, &e).filter(|_| direct) {
+                Some(raised) => Some(raised),
                 None if req.runs_only_here() => exe_runtime_write(&e).or_else(|| exe_conversion(&e)),
                 None if direct => exe_runtime_write(&e),
                 None => exe_runtime(&e),
@@ -155348,6 +155489,7 @@ fn try_blr_writing(
                 // generator a second time. A request that raised after a
                 // draw is then the source path's whole.
                 false if !failed.generators.is_empty() => out("it raised after advancing a generator, at no known place"),
+                false if statement => BlrProcOutcome::Runtime(positions.place(typed, None, "")),
                 false => BlrProcOutcome::Runtime(typed),
             };
         }
@@ -155436,6 +155578,8 @@ struct FnReady {
     meta: ProcMeta,
     /// [blr_has_non_ascii_literal]
     wide_literal: bool,
+    /// [fire_crab_exe::Request::one_set]
+    one_set: bool,
     /// the request, its shape seen to; None where the executor does not read
     /// it (one that writes, for [try_blr_writing] to read, too)
     request: Option<fire_crab_exe::Request>,
@@ -155462,13 +155606,18 @@ fn function_ready(db: &Database, name: &str) -> std::sync::Arc<Option<FnReady>> 
             // (an inline COLLATE: Shape::collated_cast)
             !(shape.collated_cast && shape.meets_unslotted) && !req.uses_generators
         });
-        Some(FnReady { wide_literal: blr_has_non_ascii_literal(&blr), blr, meta, request })
+        let one_set = match &request {
+            Some(r) => r.one_set,
+            None => body_seen_through(db, fire_crab_exe::parse_in(&db.bytes(), db.page_size, &blr, true, fire_crab_exe::Body::Stored(true, name))).is_ok_and(|r| r.one_set),
+        };
+        Some(FnReady { wide_literal: blr_has_non_ascii_literal(&blr), one_set, blr, meta, request })
     })
 }
 
 /// The arguments as the function's request takes them.
 fn function_args(ready: &FnReady, name: &str, args: &[Value], lit_ok: bool) -> Result<Vec<Value>, FnBlrOutcome> {
-    if !lit_ok && ready.wide_literal {
+    let one_set = ready.one_set && utf8_attached();
+    if !lit_ok && ready.wide_literal && !one_set {
         return Err(FnBlrOutcome::Outside);
     }
     let meta = &ready.meta;
@@ -155480,7 +155629,7 @@ fn function_args(ready: &FnReady, name: &str, args: &[Value], lit_ok: bool) -> R
     }
     // the SAME argument binding as the source path (typed CVT errors surface)
     match bind_proc_args(name, meta, &filled, args.len()) {
-        Ok(b) if text_not_ascii(&b, &meta.ins) => Err(FnBlrOutcome::Outside),
+        Ok(b) if !one_set && text_not_ascii(&b, &meta.ins) => Err(FnBlrOutcome::Outside),
         Ok(b) => Ok(b),
         Err(ProcErr { status: Some(ev), .. }) => Err(FnBlrOutcome::Runtime(ev)),
         Err(_) => Err(FnBlrOutcome::Outside),
@@ -155532,6 +155681,7 @@ fn try_function_blr_at(database: &Option<Database>, name: &str, args: &[Value], 
     // thread-local (slice 70)
     fire_crab_exe::set_session_zone(session_zone_id());
     let mut positions = if !req.runs_only_here() { Default::default() } else { function_debug_map(db, name) };
+    let _telling = Telling::of(req, &positions, &format!("At function {}", quoted_qualified_pkg(name)));
     let mut sends = exe_read(db, req, &bound_args, false, &positions.mark());
     // A FUNCTION KEEPS NO PLACE until it raises: a second run of it, which
     // writes nothing, says where
@@ -155605,7 +155755,7 @@ fn try_function_blr_at(database: &Option<Database>, name: &str, args: &[Value], 
     if matches!(v, Value::Text(_)) {
         if let Some(o) = meta.outs.first() {
             if text_in_nontext_output(std::slice::from_ref(&v), std::slice::from_ref(o))
-                || text_not_ascii(std::slice::from_ref(&v), std::slice::from_ref(o))
+                || !one_set_here(req) && text_not_ascii(std::slice::from_ref(&v), std::slice::from_ref(o))
             {
                 return FnBlrOutcome::Outside;
             }
@@ -158547,7 +158697,8 @@ fn fire_trigger_blr(
         Ok(w) => w,
         Err(failed) => {
             let conflict = failed.error.strip_prefix(fire_crab_exe::UPDATE_CONFLICT).and_then(|n| n.parse::<u64>().ok());
-            let Some(typed) = exe_runtime_write(&failed.error).or(conflict.map(EvalErr::UpdateConflict)) else {
+            let known = exe_user_exception(db, &failed.error).or_else(|| exe_runtime_write(&failed.error));
+            let Some(typed) = known.or(conflict.map(EvalErr::UpdateConflict)) else {
                 return Err(outside(&failed.error));
             };
             exe_generators_stand(db, &failed.generators, None).map_err(|e| outside(&e))?;
@@ -158857,9 +159008,9 @@ fn block_body(
 ) -> (Vec<u8>, DebugMap) {
     let cs = db.as_ref().map_or(0, db_default_cs);
     let width = fire_crab_ods::intl::bytes_per_char(cs).max(1) as u16;
-    if width > 1 && synth.to_ascii_uppercase().contains("CHAR") {
+    if width > 1 && (synth.to_ascii_uppercase().contains("CHAR") || utf8_attached() && !synth.is_ascii()) {
         fire_crab_dsql::set_default_charset(cs as u16, width);
-        let again = fire_crab_dsql::compile_procedure_full_with_funcs(synth, funcs);
+        let again = with_attachment_literals(|| fire_crab_dsql::compile_procedure_full_with_funcs(synth, funcs));
         fire_crab_dsql::set_default_charset(0, 1);
         if let Some(again) = again {
             return (again.blob, debug_map(&again.debug));
@@ -158966,6 +159117,9 @@ fn run_block_routed(
 
 fn block_needs_blr_core(source: &str) -> bool {
     let masked = mask_literals(&source.to_ascii_uppercase());
+    if masked.contains("RDB$ERROR") {
+        return true;
+    }
     let mut at = 0;
     while let Some(c) = find_word(&masked, "CURRENT", at) {
         at = c + "CURRENT".len();
@@ -159064,9 +159218,7 @@ fn run_block_blr_as(
 ) -> Result<(Vec<Value>, Vec<Vec<Value>>), ProcErr> {
     let bound = bind_proc_args(ANONYMOUS_BLOCK, meta, args, args.len())?;
     let outside = |why: &str| ProcErr::from(format!("a block for the BLR executor: {}", why));
-    if blr_has_non_ascii_literal(blr) || text_not_ascii(&bound, &meta.ins) {
-        return Err(outside("text that is not ASCII"));
-    }
+    let wide = blr_has_non_ascii_literal(blr) || text_not_ascii(&bound, &meta.ins);
     if database.as_ref().is_some_and(|db| blr_reads_collated_relation(db, blr)) {
         return Err(outside("a collation"));
     }
@@ -159074,6 +159226,15 @@ fn run_block_blr_as(
         Some(db) => body_seen_through(db, fire_crab_exe::parse_in(&db.bytes(), db.page_size, blr, false, fire_crab_exe::Body::Map(false, &positions.raw))),
         None => fire_crab_exe::parse(blr),
     };
+    if wide && !parsed.as_ref().is_ok_and(one_set_here) {
+        // (one that writes is read so below)
+        let writing = database.as_ref().filter(|_| parsed.is_err()).map(|db| {
+            body_seen_through(db, fire_crab_exe::parse_in(&db.bytes(), db.page_size, blr, true, fire_crab_exe::Body::Map(false, &positions.raw)))
+        });
+        if !writing.is_some_and(|w| w.as_ref().is_ok_and(one_set_here)) {
+            return Err(outside("text that is not ASCII"));
+        }
+    }
     PLACE_LOST.with(|p| p.set(false));
     let outcome = match parsed {
         // it writes nothing and draws nothing: its answer is its sends
@@ -159082,6 +159243,7 @@ fn run_block_blr_as(
                 fire_crab_exe::set_session_zone(session_zone_id());
                 let positions = positions.with_called(db, &req);
                 let marks = positions.mark();
+                let _telling = Telling::of(&req, &positions, frame);
                 match exe_read(db, &req, &bound, false, &marks) {
                     Ok(sends) if meta.outs.is_empty() => {
                         drop(sends);
@@ -159118,7 +159280,7 @@ fn run_block_blr_as(
             if PLACE_LOST.with(|p| p.get()) && sent.is_empty() && !block_loops(&meta.source) {
                 return Err(outside("an error in a stored function"));
             }
-            let rows = database.as_ref().and_then(|db| fire_crab_exe::parse_in(&db.bytes(), db.page_size, blr, true, fire_crab_exe::Body::Map(false, &positions.raw)).ok()).and_then(|req| match blr_outcome(&req, sent, &meta.outs) {
+            let rows = database.as_ref().and_then(|db| body_seen_through(db, fire_crab_exe::parse_in(&db.bytes(), db.page_size, blr, true, fire_crab_exe::Body::Map(false, &positions.raw))).ok()).and_then(|req| match blr_outcome(&req, sent, &meta.outs) {
                 BlrProcOutcome::Rows(rows, _) => Some(rows),
                 _ => None,
             });
@@ -167530,9 +167692,7 @@ fn after_auth(
         // transaction's uncommitted CREATE TABLE is "Table unknown" here,
         // as the engine's metadata transaction answers (measured)
         let _reader_view = fire_crab_ods::tra::ReaderViewGuard::set(Some(
-            fire_crab_ods::tra::OwnTx::owner(
-                database.as_ref().map(|d| d.own_tx().ids().to_vec()).unwrap_or_default(),
-            ),
+            database.as_ref().map(|d| d.own_tx()).unwrap_or_default(),
         ));
         set_blob_source(database.as_ref());
         // AND THE IMAGE A ROLLBACK WOULD PUT BACK IS REFRESHED HERE.
@@ -177084,6 +177244,7 @@ fn local_host() -> String {
 /// Run the fire-crab wire server on `addr` (e.g. "127.0.0.1:3051"),
 /// authenticating `user`/`password`. One thread per connection.
 pub fn serve(addr: &str, user: &str, password: &str) -> std::io::Result<()> {
+    let _ = fire_crab_exe::SEARCH.set(search_for_exe);
     let listener = TcpListener::bind(addr)?;
     if let Ok(a) = listener.local_addr() {
         OWN_PORT.store(a.port(), std::sync::atomic::Ordering::Relaxed);

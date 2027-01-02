@@ -1063,7 +1063,16 @@ fn message(code: u32) -> Option<&'static str> {
 /// `TraceStatusVectorImpl::getText`: each code as `%9lu : <message>`, the
 /// message's `@n` filled from the arguments after it (fb_interpret).
 pub fn status_text(v: &[Status]) -> String {
-    let mut out = String::new();
+    status_messages(v).into_iter().map(|(code, text)| format!("{:9} : {}\n", code, text)).collect()
+}
+
+/// ...the messages alone.
+pub fn status_lines(v: &[Status]) -> Vec<String> {
+    status_messages(v).into_iter().map(|m| m.1).collect()
+}
+
+fn status_messages(v: &[Status]) -> Vec<(u32, String)> {
+    let mut out = Vec::new();
     let mut i = 0;
     while i < v.len() {
         let Status::Gds(code) = v[i] else {
@@ -1094,7 +1103,7 @@ pub fn status_text(v: &[Status]) -> String {
             }
             None => format!("unknown ISC error {}", code),
         };
-        out.push_str(&format!("{:9} : {}\n", code, text));
+        out.push((code, text));
     }
     out
 }

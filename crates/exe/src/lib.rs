@@ -307,7 +307,7 @@ pub enum Expr {
     /// compiled as the reference compiler's unfolded subtract
     Substr(Box<Expr>, Box<Expr>, Box<Expr>),
     /// blr_trim: where (0 both, 1 leading, 2 trailing), spec 0 =
-    /// spaces (spec 1, trim-by-character, is unconverted)
+    /// spaces (spec 1, by a text, is the function TRIM)
     Trim(u8, Box<Expr>),
     /// blr_cast: convert to the carried descriptor's type - range
     /// checks error (never wrap), text width overflows error (never
@@ -1056,6 +1056,20 @@ pub fn set_error_identity(f: fn(&str) -> Option<Identity>) {
     IDENTITY.with(|i| i.set(Some(f)));
 }
 
+/// The server's words for a caught error: what was raised; of an exception
+/// of the user's, its number and message; the routines it came through and
+/// where the one that caught it stood. Without those: the exception's name.
+pub type ErrorTexts = fn(&str, Option<(i64, String)>, Option<SubTrail>) -> Option<String>;
+
+thread_local! {
+    static ERROR_TEXTS: std::cell::Cell<Option<ErrorTexts>> = const { std::cell::Cell::new(None) };
+}
+
+/// See [ErrorTexts].
+pub fn set_error_texts(f: ErrorTexts) {
+    ERROR_TEXTS.with(|i| i.set(Some(f)));
+}
+
 fn identity_of(e: &str) -> Result<Identity, String> {
     IDENTITY.with(|i| i.get()).and_then(|f| f(e)).ok_or_else(|| "a handler of a code, for an error whose codes are not known here - unconverted".into())
 }
@@ -1084,6 +1098,23 @@ pub const MESSAGE_NOT_FORMED: &str = "\u{2}";
 /// Added to an error a user's trigger left: the engine names the trigger,
 /// and this executor does not know where in it that was.
 pub const IN_TRIGGER: &str = " -At trigger of the user's";
+
+/// A message with `@1`, `@2` .. as they were given, one left out as it is.
+fn formatted(text: &str, given: &[String]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.chars().peekable();
+    while let Some(c) = rest.next() {
+        let n = rest.peek().and_then(|d| d.to_digit(10)).filter(|_| c == '@');
+        match n.and_then(|n| given.get((n as usize).wrapping_sub(1))) {
+            Some(v) => {
+                out.push_str(v);
+                rest.next();
+            }
+            None => out.push(c),
+        }
+    }
+    out
+}
 
 /// The name of the user exception this error is, and its own message.
 pub fn user_exception(e: &str) -> Option<(&str, Option<&str>)> {
@@ -1223,9 +1254,16 @@ pub const RANGE_BY_NOT_POSITIVE: &str = "Range-based FOR BY argument must be pos
 /// isc_argmustbe_exact_range_for
 pub const RANGE_NOT_EXACT: &str = "Arguments for range-based FOR must be exact numeric types";
 
+/// The server's own `LIKE .. ESCAPE` (true) and `SIMILAR TO`: the value, the
+/// pattern and the escape. None: an error in the pattern.
+pub type Search = fn(bool, &str, &str, Option<char>) -> Option<bool>;
+pub static SEARCH: std::sync::OnceLock<Search> = std::sync::OnceLock::new();
+
 /// A text past the width it is moved into; the width and the text's own
 /// length follow (`2, actual 3`).
 pub const TRUNCATED: &str = "string right truncation: expected length ";
+/// A character another set has no place for.
+pub const NOT_TRANSLITERATED: &str = "Cannot transliterate character between character sets";
 
 /// A constraint's error, or a user exception: those whose text the server
 /// takes from here ([IN_TRIGGER]).
@@ -1295,6 +1333,7 @@ pub fn is_runtime_error(e: &str) -> bool {
         // toInteger): isc_arith_except with the integer overflow
         || e == INT128_NARROWED
         || e.starts_with(TRUNCATED)
+        || e == NOT_TRANSLITERATED
         || e == RANGE_BY_NOT_POSITIVE
         || e == RANGE_NOT_EXACT
         // a record changed and committed after the reader's snapshot began
@@ -1451,6 +1490,16 @@ pub struct Request {
     /// subquery in an UPDATE's assignments: its errors are whole, and placed,
     /// from here
     pub only_here: bool,
+    /// it asks an error's name or message ([set_error_texts])
+    pub tells: bool,
+    /// a literal of it is not ASCII
+    pub wide: bool,
+    /// ...or is, and has another set than UTF8; or a parameter, a variable or
+    /// a cast has
+    pub foreign: bool,
+    /// every text it meets is of UTF8, as [settle_text] found: the strings
+    /// this executor moves without their sets are then right outside ASCII
+    pub one_set: bool,
     /// what a run would work out of the tree anew each time
     pub kept: TreeFacts,
 }
@@ -1572,6 +1621,11 @@ struct P<'a> {
     names: Option<(&'a fire_crab_ods::Image, usize)>,
     /// what the type read last asks of its values
     rule: Option<Rule>,
+    /// [Request::wide] and [Request::foreign]
+    wide: bool,
+    foreign: bool,
+    /// [Request::tells]
+    tells: bool,
     /// ...of the parameters by message and slot, and of the variables; named
     /// before the body is read
     param_rules: Vec<(u8, u16, std::sync::Arc<Rule>)>,
@@ -1717,13 +1771,21 @@ impl<'a> P<'a> {
     /// One message-descriptor dtype - the subset the dsql crate emits
     /// for INTEGER/SMALLINT/BIGINT/VARCHAR outputs.
     fn msg_slot(&mut self) -> Result<MsgSlot, String> {
+        let slot = self.any_slot()?;
+        let text = matches!(slot.dtype, blr::DT_TEXT | blr::DT_VARYING | blr::DT_TEXT2 | blr::DT_VARYING2)
+            || slot.dtype == blr::DT_BLOB2 && slot.blob_sub == 1;
+        self.foreign |= text && slot.ttype != UTF8;
+        Ok(slot)
+    }
+
+    fn any_slot(&mut self) -> Result<MsgSlot, String> {
         self.rule = None;
         let dtype = self.u8()?;
         Ok(match dtype {
             // a domain, or a column's type, by name; blr_not_nullable
             18 | 19 | 21 | 22 | 32 | 33 if self.names.is_some() => return self.named_type(dtype),
             20 if self.names.is_some() => {
-                let slot = self.msg_slot()?;
+                let slot = self.any_slot()?;
                 let of = self.rule.take();
                 let (check, default) = of.map_or((None, None), |r| (r.check, r.default));
                 self.rule = Some(Rule { item: String::new(), slot: slot.clone(), not_null: true, check, default });
@@ -2052,8 +2114,12 @@ impl<'a> P<'a> {
                 p => Err(format!("time precision {} unconverted", p)),
             },
             // INFO_TYPE_GDSCODE, _SQLCODE, _SQLSTATE: a literal, as every kind is
-            blr::INTERNAL_INFO if matches!(self.b.get(self.i + 3), Some(3 | 4 | 7)) => match self.expr()? {
-                Expr::Literal(Value::Int(kind @ (3 | 4 | 7))) => Ok(Expr::ErrInfo(kind as u8)),
+            // (.. and _EXCEPTION, _ERROR_MSG, which no source interpreter knows)
+            blr::INTERNAL_INFO if matches!(self.b.get(self.i + 3), Some(3 | 4 | 7..=9)) => match self.expr()? {
+                Expr::Literal(Value::Int(kind @ (3 | 4 | 7..=9))) => {
+                    self.tells |= kind > 7;
+                    Ok(Expr::ErrInfo(kind as u8))
+                }
                 _ => Err("blr_internal_info of no literal unconverted".into()),
             },
             blr::INTERNAL_INFO => match self.expr()? {
@@ -2124,7 +2190,9 @@ impl<'a> P<'a> {
                 let wher = self.u8()?;
                 let spec = self.u8()?;
                 if spec != 0 {
-                    return Err("TRIM by character unconverted".into());
+                    // by a text, all of it at a time (as a function)
+                    let (what, of) = (self.expr()?, self.expr()?);
+                    return Ok(Expr::SysFn("TRIM".into(), vec![Expr::Literal(Value::Int(wher.into())), what, of]));
                 }
                 Ok(Expr::Trim(wher, Box::new(self.expr()?)))
             }
@@ -2169,7 +2237,7 @@ impl<'a> P<'a> {
             )),
             blr::NEGATE => Ok(Expr::Negate(Box::new(self.expr()?))),
             blr::LITERAL => {
-                let s = self.msg_slot()?;
+                let s = self.any_slot()?;
                 // a BINARY literal (`x'4100'`) keeps its set, so that what it
                 // meets is compared with the zero fill ([Exec::is_octets])
                 let octets = (s.dtype == blr::DT_TEXT2 && s.ttype == 1 && s.length > 0).then(|| s.clone());
@@ -2201,6 +2269,10 @@ impl<'a> P<'a> {
                             .ok_or("literal ends early")?
                             .to_vec();
                         self.i += n;
+                        if !bytes.is_ascii() {
+                            self.wide = true;
+                            self.foreign |= s.ttype != UTF8;
+                        }
                         Value::Text(
                             String::from_utf8(bytes)
                                 .map_err(|_| "literal not utf8")?,
@@ -2379,6 +2451,20 @@ impl<'a> P<'a> {
             blr::BETWEEN => Bool::Between(self.expr()?, self.expr()?, self.expr()?),
             blr::LIKE => Bool::Like(self.expr()?, self.expr()?),
             blr::STARTING => Bool::Starting(self.expr()?, self.expr()?),
+            // the other searches, in a body (a query's are its plan's), as
+            // functions: blr_containing, blr_ansi_like, blr_similar
+            53 | 108 | 188 if !matches!(self.of, Body::Unnamed) => {
+                let mut args = vec![self.expr()?, self.expr()?];
+                if verb == 108 || verb == 188 && self.u8()? != 0 {
+                    args.push(self.expr()?);
+                }
+                let name = match verb {
+                    53 => "CONTAINING",
+                    108 => "LIKE",
+                    _ => "SIMILAR",
+                };
+                Bool::Cmp(blr::EQL, Expr::SysFn(name.into(), args), Expr::Literal(Value::Bool(true)))
+            }
             blr::ANY => Bool::Any(Box::new(self.rse_entry()?)),
             blr::UNIQUE => Bool::UniqueRse(Box::new(self.rse_entry()?)),
             v @ (blr::ANSI_ANY | blr::ANSI_ALL) => {
@@ -3033,6 +3119,9 @@ impl<'a> P<'a> {
         self.writes |= request.writes;
         self.locals.reaches |= request.reaches;
         self.ahead |= request.only_here;
+        self.wide |= request.wide;
+        self.tells |= request.tells;
+        self.foreign |= request.foreign;
         self.calls.extend(request.calls.iter().cloned());
         self.streamed |= request.streamed;
         Ok(SubRoutine { name, function, request, defaults, inputs: names, columns, places: Vec::new() })
@@ -3394,19 +3483,16 @@ impl<'a> P<'a> {
             }
             // blr_abort blr_gds_code "check_constraint": what a CHECK's
             // trigger does when its condition does not hold
-            blr::ABORT if self.trigger => {
-                if self.u8()? != blr::GDS_CODE {
-                    return Err("blr_abort of an exception or an SQL code - unconverted".into());
-                }
+            blr::ABORT if self.trigger && self.b.get(self.i) == Some(&blr::GDS_CODE) => {
+                self.i += 1;
                 let code = self.counted_name()?;
                 if code != "check_constraint" {
                     return Err(format!("blr_abort of {} - unconverted", code));
                 }
                 Ok(Stmt::CheckViolated)
             }
-            // ExceptionNode::parse (a trigger's error names the trigger: the
-            // source path's)
-            blr::ABORT if !self.trigger => {
+            // ExceptionNode::parse
+            blr::ABORT => {
                 let kind = self.u8()?;
                 if kind == blr::RAISE {
                     return Ok(Stmt::Raise(None));
@@ -4531,6 +4617,20 @@ fn sys_fn(name: &str, args: &[Value]) -> Result<Value, String> {
                 Value::Text(if name == "LPAD" { fill + &body } else { body + &fill })
             }
         }
+        "TRIM" => {
+            let (what, t) = (sf_text(arg(1)?)?, sf_text(arg(2)?)?);
+            let mut out = &t[..];
+            if !what.is_empty() {
+                let wher = arg(0)?;
+                while *wher != Value::Int(2) && out.starts_with(&what[..]) {
+                    out = &out[what.len()..];
+                }
+                while *wher != Value::Int(1) && out.ends_with(&what[..]) {
+                    out = &out[..out.len() - what.len()];
+                }
+            }
+            Value::Text(out.to_string())
+        }
         "REVERSE" => Value::Text(sf_text(arg(0)?)?.chars().rev().collect()),
         "REPLACE" => {
             let t = sf_text(arg(0)?)?;
@@ -5480,6 +5580,10 @@ fn coerce_temporal(v: Value, slot: Option<&MsgSlot>) -> Result<Value, String> {
     // a string into a DATE, a TIME or a TIMESTAMP: CVT_string_to_datetime
     if let (Some(dt @ (blr::DT_SQL_DATE | blr::DT_SQL_TIME | blr::DT_TIMESTAMP)), Value::Text(t)) = (slot.map(|s| s.dtype), &v) {
         use cvt_datetime::{string_to_datetime_why, CvtFail, ExpectTemporal};
+        // (blanks at its end never count)
+        if t.trim_end_matches(' ').len() > 130 {
+            return Err(format!("{TRUNCATED}130, actual {}", t.len()));
+        }
         let expect = match dt {
             blr::DT_SQL_DATE => ExpectTemporal::Date,
             blr::DT_SQL_TIME => ExpectTemporal::Time,
@@ -5685,7 +5789,7 @@ fn no_number(t: &str) -> String {
     let hex = digits.get(..2).is_some_and(|h| h.eq_ignore_ascii_case("0x"));
     // (INF and NAN are words some numbers know)
     let word = digits.bytes().next().is_some_and(|b| b"iInN".contains(&b));
-    if !hex && !word && s.bytes().any(|b| b.is_ascii_alphabetic() && !b"eE".contains(&b)) {
+    if !hex && !word && s.bytes().any(|b| !b.is_ascii() || b.is_ascii_alphabetic() && !b"eE".contains(&b)) {
         return format!("conversion error from string \"{}\"", t);
     }
     "a text of this spelling assigned to a number - unconverted".into()
@@ -5832,7 +5936,7 @@ thread_local! {
 /// executor's surface is an Err, which the caller turns into "outside"
 /// so the source interpreter runs the body instead.
 pub fn parse_value_blr(blr_bytes: &[u8]) -> Result<Expr, String> {
-    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, long_literals: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, recursing: false, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names: None, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Unnamed, locals: local::Locals::new() };
+    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, long_literals: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, recursing: false, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names: None, rule: None, wide: false, foreign: false, tells: false, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Unnamed, locals: local::Locals::new() };
     if !p.version5()? {
         return Err("computed blr is not blr_version5 - unconverted".into());
     }
@@ -5875,7 +5979,7 @@ pub fn parse_writing(blr_bytes: &[u8]) -> Result<Request, String> {
 }
 
 fn parse_as<'a>(blr_bytes: &'a [u8], allow_writes: bool, names: Option<(&'a fire_crab_ods::Image, usize)>, of: Body<'a>) -> Result<Request, String> {
-    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, long_literals: 0, uses_generators: false, allow_writes, writes: false, rses: 0, recursing: false, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names: None, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Unnamed, locals: local::Locals::new() };
+    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, long_literals: 0, uses_generators: false, allow_writes, writes: false, rses: 0, recursing: false, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names: None, rule: None, wide: false, foreign: false, tells: false, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Unnamed, locals: local::Locals::new() };
     (p.names, p.of) = (names, of);
     if !p.version5()? {
         return Err("not blr_version5 - unconverted".into());
@@ -5989,7 +6093,11 @@ fn parse_as<'a>(blr_bytes: &'a [u8], allow_writes: bool, names: Option<(&'a fire
         reaches: p.locals.reaches,
         order,
         subs,
-        only_here: !p.series.is_empty() || p.ahead,
+        only_here: !p.series.is_empty() || p.ahead || p.tells,
+        tells: p.tells,
+        wide: p.wide,
+        foreign: p.foreign,
+        one_set: false,
         calls: p.calls,
         streamed: p.streamed,
         may_write: allow_writes,
@@ -6024,6 +6132,14 @@ pub struct Trigger {
     order: Vec<(u32, std::mem::Discriminant<Stmt>)>,
     /// it draws a generator
     pub uses_generators: bool,
+    /// [Request::wide], [Request::foreign]
+    pub wide: bool,
+    pub foreign: bool,
+    /// [trigger_of_one_set], where it was asked
+    one_set: bool,
+    /// its statements' (line, column, BLR offset), of its debug blob
+    places: Vec<(u32, u32, u32)>,
+    once: std::cell::OnceCell<SubNeeds>,
 }
 
 impl Trigger {
@@ -6046,7 +6162,7 @@ pub fn parse_trigger_in(file: &fire_crab_ods::Image, page_size: usize, blr_bytes
 }
 
 fn parse_trigger_as<'a>(blr_bytes: &'a [u8], names: Option<(&'a fire_crab_ods::Image, usize)>, debug: &'a [u8]) -> Result<Trigger, String> {
-    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, long_literals: 0, uses_generators: false, allow_writes: true, writes: false, rses: 0, recursing: false, field_target: None, trigger: true, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Map(false, debug), locals: local::Locals::new() };
+    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, long_literals: 0, uses_generators: false, allow_writes: true, writes: false, rses: 0, recursing: false, field_target: None, trigger: true, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names, rule: None, wide: false, foreign: false, tells: false, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Map(false, debug), locals: local::Locals::new() };
     if !p.version5()? {
         return Err("not blr_version5 - unconverted".into());
     }
@@ -6112,7 +6228,8 @@ fn parse_trigger_as<'a>(blr_bytes: &'a [u8], names: Option<(&'a fire_crab_ods::I
     if order.len() != p.order.len() + 1 {
         order.clear();
     }
-    Ok(Trigger { order, uses_generators: p.uses_generators, name: String::new(), sequence: 0, kind: 0, constraint: None, system: false, column_vars, defaults: std::rc::Rc::new(Vec::new()), declares, var_slots, body })
+    let places = debug_names(debug).unwrap_or_default().places;
+    Ok(Trigger { places, once: Default::default(), order, uses_generators: p.uses_generators, wide: p.wide, foreign: p.foreign, one_set: false, name: String::new(), sequence: 0, kind: 0, constraint: None, system: false, column_vars, defaults: std::rc::Rc::new(Vec::new()), declares, var_slots, body })
 }
 
 // -------------------------------------------------------------- execute
@@ -7133,6 +7250,8 @@ fn expr_desc(
             Some(SlotDesc { dtype, len, charset: 0, coll: 0, scale: NO_SCALE })
         }
         Expr::ErrInfo(7) => None,
+        // (MAX_QUALIFIED_NAME_TO_STRING_LEN, MAX_ERROR_MSG_LENGTH)
+        Expr::ErrInfo(kind @ (8 | 9)) => Some(SlotDesc { dtype: dtype::VARYING, len: if *kind == 8 { 1038 } else { 4098 }, charset: 4, coll: 0, scale: NO_SCALE }),
         Expr::ErrInfo(_) => Some(SlotDesc { dtype: dtype::LONG, len: 4, charset: 0, coll: 0, scale: 0 }),
         Expr::SessionName(_) => Some(SlotDesc { dtype: dtype::VARYING, len: 252, charset: 4, coll: 0, scale: 0 }),
         Expr::RowCount | Expr::Connection | Expr::TriggerAction => Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0, scale: 0 }),
@@ -7618,6 +7737,9 @@ fn sysfn_desc(
     let arg = |i: usize| -> Option<SlotDesc> {
         expr_desc(file, page_size, msg_slots, var_slots, frames, args.get(i)?)
     };
+    if let ("TRIM", [_, _, of]) = (name, args) {
+        return expr_desc(file, page_size, msg_slots, var_slots, frames, &Expr::Trim(0, Box::new(of.clone())));
+    }
     let dbl = || SlotDesc { dtype: dtype::DOUBLE, len: 8, charset: 0, coll: 0, scale: NO_SCALE };
     // the transcendental family and friends: DOUBLE (DEC128 over a
     // decimal argument - makeDblDecResult)
@@ -9202,6 +9324,18 @@ struct Called {
     descs: std::sync::Arc<Vec<SlotDesc>>,
 }
 
+/// What a routine asks for each time it is called, worked out once.
+#[derive(Clone)]
+struct SubNeeds {
+    needs: std::rc::Rc<RequestNeeds>,
+    marked: std::rc::Rc<StmtPlaces>,
+    msg_slots: std::rc::Rc<Vec<Vec<MsgSlot>>>,
+    var_slots: std::rc::Rc<Vec<Option<MsgSlot>>>,
+}
+
+/// A stored function and the relations it reads, where it only reads.
+type KnownFunction = (std::rc::Rc<Called>, Option<std::rc::Rc<Vec<u16>>>);
+
 /// See [Exec::written_keys]: the column's scale, and the records by value.
 struct WrittenKeys {
     scale: i8,
@@ -9329,6 +9463,8 @@ struct Exec<'a> {
     /// the values of the calls the engine makes once in a request
     /// ([Exec::call_stored]), by the address of the call's name
     called_once: std::collections::HashMap<usize, (u64, Value)>,
+    /// the functions called, by the address of the call's name
+    known: QuickMap<usize, KnownFunction>,
     /// the values of functions that only read ([steady_function]), by the
     /// function and its arguments
     steady_values: std::collections::HashMap<(usize, String), Value>,
@@ -9364,7 +9500,7 @@ struct Exec<'a> {
     marked: std::rc::Rc<StmtPlaces>,
     /// the routines the request declares, and what each reads
     subs: Vec<std::sync::Arc<SubRoutine>>,
-    sub_needs: std::collections::HashMap<usize, (std::rc::Rc<RequestNeeds>, std::rc::Rc<StmtPlaces>)>,
+    sub_needs: QuickMap<usize, SubNeeds>,
     at: Option<u32>,
     placement_lost: bool,
     /// everything done to that copy, in order ([PageOp])
@@ -9388,11 +9524,16 @@ struct Exec<'a> {
     /// generator advances live HERE, never in the file - reads in
     /// one execution see each other's steps
     gen_overlay: std::collections::BTreeMap<i64, i64>,
+    /// [Request::one_set] of the routine running
+    one_set: bool,
+    /// ...and which it is, where not the request itself: a function or not,
+    /// its name, [SubRoutine::places]
+    running: Option<(bool, String, Vec<(u32, u32, u32)>)>,
     variables: Vec<Value>,
     /// per message number: the slot buffer
     msg_bufs: Vec<Vec<Value>>,
-    msg_slots: Vec<Vec<MsgSlot>>,
-    var_slots: Vec<Option<MsgSlot>>,
+    msg_slots: std::rc::Rc<Vec<Vec<MsgSlot>>>,
+    var_slots: std::rc::Rc<Vec<Option<MsgSlot>>>,
     frames: Vec<StreamFrame>,
     /// every executed blr_send: (message number, buffer snapshot)
     sends: Vec<(u8, Vec<Value>)>,
@@ -9830,6 +9971,7 @@ fn bind_and_execute_mode_inner(
         begun: Vec::new(),
         as_begun: false,
         called_once: Default::default(),
+        known: Default::default(),
         steady_values: Default::default(),
         steady_rows: Default::default(),
         steady_kept: 0,
@@ -9857,10 +9999,12 @@ fn bind_and_execute_mode_inner(
         write_seq: 0,
         write_scan: false,
         gen_overlay: std::collections::BTreeMap::new(),
+        one_set: request.one_set,
+        running: None,
         variables: vec![Value::Null; request.declares],
         msg_bufs,
-        msg_slots,
-        var_slots: request.var_slots.clone(),
+        msg_slots: msg_slots.into(),
+        var_slots: request.var_slots.clone().into(),
         frames: Vec::new(),
         sends: Vec::new(),
         leaving: None,
@@ -9991,6 +10135,9 @@ pub struct Left {
     /// the line and column of that statement, of a routine that knows them
     /// ([SubRoutine::places])
     pub place: Option<(u32, u32)>,
+    /// where a handler had caught the error that the same routine, the next
+    /// one in the trail, raised again
+    pub again: bool,
 }
 
 thread_local! {
@@ -9998,8 +10145,24 @@ thread_local! {
     static SUB_TRAIL: std::cell::RefCell<SubTrail> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// An error leaves a routine: where its own handlers had caught it is said to
+/// be of that routine.
+fn left(l: Left, places: &[(u32, u32, u32)]) {
+    SUB_TRAIL.with(|t| {
+        let mut t = t.borrow_mut();
+        for own in t.iter_mut().filter(|o| o.name.is_empty()) {
+            (own.function, own.name) = (l.function, l.name.clone());
+            own.place = places.iter().find(|p| Some(p.2) == own.at).map(|p| (p.0, p.1));
+        }
+        t.push(l);
+    });
+}
+
 /// Before the name of a STORED function in the trail of an error.
 pub const IN_STORED: char = '\u{1}';
+
+/// ...and of a trigger.
+pub const OF_TRIGGER: char = '\u{2}';
 
 /// The offsets the nested routines of the next request keep their place
 /// by, each by kind and name - what `marks` is to the request itself.
@@ -10139,6 +10302,10 @@ pub fn execute_trigger_values(
         order: Vec::new(),
         subs: Default::default(),
         only_here: true,
+        tells: false,
+        wide: false,
+        foreign: true,
+        one_set: false,
         calls: Vec::new(),
         streamed: false,
         may_write: true,
@@ -10242,7 +10409,7 @@ impl<'a> Exec<'a> {
         for (arg, slot) in args.iter().zip(slots.iter().step_by(2)) {
             let v = self.eval(arg)?;
             // (the server binds such a text to a stored one's parameter)
-            if stored && matches!(&v, Value::Text(t) if !t.is_ascii()) {
+            if stored && !request.one_set && matches!(&v, Value::Text(t) if !t.is_ascii()) {
                 return Err("text that is not ASCII for a stored procedure - unconverted".into());
             }
             let v = coerce_temporal(coerce_parameter(v, slot)?, Some(slot))?;
@@ -10250,7 +10417,67 @@ impl<'a> Exec<'a> {
             input.push(v);
             input.push(Value::Int(if null { -1 } else { 0 }));
         }
-        self.run_routine(std::sync::Arc::as_ptr(&sub) as usize, &sub, input)
+        let sent = self.run_routine(std::sync::Arc::as_ptr(&sub) as usize, &sub, input)?;
+        self.one_set_sent(stored, request, &sent)?;
+        Ok(sent)
+    }
+
+    /// The number and the message of a user exception.
+    fn exception_of(&self, name: &str) -> Result<(i64, String), String> {
+        let rows = catalog_rows(self.file, self.page_size, "RDB$EXCEPTIONS", &[("RDB$EXCEPTION_NAME", name)], &["RDB$EXCEPTION_NUMBER", "RDB$MESSAGE"]);
+        match &rows[..] {
+            // (the column is NONE: a character each byte, of what is UTF-8 mostly)
+            [row] => match (&row[0], &row[1]) {
+                (Value::Int(n), Value::Text(t)) => {
+                    let text = fire_crab_ods::intl::carrier_encode(t).and_then(|b| String::from_utf8(b).ok()).unwrap_or_else(|| t.clone());
+                    Ok((*n, text.trim_end().to_string()))
+                }
+                (Value::Int(n), Value::Null) => Ok((*n, String::new())),
+                _ => Err("an exception that is not read - unconverted".into()),
+            },
+            _ => Err("an exception of one name among several - unconverted".into()),
+        }
+    }
+
+    /// RDB$ERROR(MESSAGE), or (EXCEPTION).
+    fn error_told(&self, message: bool) -> Result<Value, String> {
+        let Some((e, trail)) = &self.caught else { return Ok(Value::Null) };
+        let named = user_exception(e).map(|u| u.0);
+        if named.is_none() && !message {
+            return Ok(Value::Null);
+        }
+        let user = match named {
+            None => None,
+            Some(name) => {
+                Some(self.exception_of(name)?)
+            }
+        };
+        if message && self.trigger_depth > 0 {
+            return Err("the message of an error caught in a trigger - unconverted".into());
+        }
+        let trail = message.then(|| {
+            let mut trail = trail.clone();
+            // (the handler's own place is the last; in a routine called, its)
+            if let (Some(last), Some((function, name, places))) = (trail.last_mut(), &self.running) {
+                let place = places.iter().find(|p| Some(p.2) == last.at).map(|p| (p.0, p.1));
+                *last = Left { function: *function, name: name.clone(), at: last.at, place, again: false };
+            }
+            trail
+        });
+        ERROR_TEXTS
+            .with(|t| t.get())
+            .and_then(|f| f(e, user, trail))
+            .map(Value::Text)
+            .ok_or_else(|| "the message of an error not known here - unconverted".into())
+    }
+
+    /// Text outside ASCII that a stored routine of several sets is given, or
+    /// answers, is not taken where the body that calls it is of one.
+    fn one_set_sent(&self, stored: bool, sub: &Request, sent: &[Value]) -> Result<(), String> {
+        if stored && self.one_set && !sub.one_set && sent.iter().any(|v| matches!(v, Value::Text(t) if !t.is_ascii())) {
+            return Err("text that is not ASCII from a routine of several sets - unconverted".into());
+        }
+        Ok(())
     }
 
     /// MOV_move into a slot of this type; `from` words the error.
@@ -10304,23 +10531,32 @@ impl<'a> Exec<'a> {
         let depth = FN_DEPTH.with(|c| c.get());
         let last = request.messages.iter().map(|(n, _)| *n as usize + 1).max().unwrap_or(0);
         let mut msg_bufs = vec![Vec::new(); last];
-        let mut msg_slots = vec![Vec::new(); last];
         for (n, s) in &request.messages {
-            msg_bufs[*n as usize] = vec![Value::Null; s.len()];
-            msg_slots[*n as usize] = s.clone();
+            if *n != 0 || input.is_empty() {
+                msg_bufs[*n as usize] = vec![Value::Null; s.len()];
+            }
         }
         if let Some(buf) = msg_bufs.first_mut().filter(|_| !input.is_empty()) {
             *buf = input;
         }
         // (the marks are set once for the whole request)
-        let (needs, marked) = self
+        let SubNeeds { needs, marked, msg_slots, var_slots } = self
             .sub_needs
             .entry(key)
             .or_insert_with(|| {
                 let wanted = SUB_MARKS
                     .with(|m| m.borrow().iter().find(|(f, n, _)| *f == function && n == name).map(|m| m.2.clone()))
                     .unwrap_or_else(|| sub.places.iter().map(|p| p.2).collect());
-                (request.needs(), statement_offsets(&request.body, &request.order, &wanted).unwrap_or_default().into())
+                let mut msg_slots = vec![Vec::new(); last];
+                for (n, s) in &request.messages {
+                    msg_slots[*n as usize] = s.clone();
+                }
+                SubNeeds {
+                    needs: request.needs(),
+                    marked: statement_offsets(&request.body, &request.order, &wanted).unwrap_or_default().into(),
+                    msg_slots: msg_slots.into(),
+                    var_slots: request.var_slots.clone().into(),
+                }
             })
             .clone();
         let cursors = self.cursor_relations.len();
@@ -10346,7 +10582,7 @@ impl<'a> Exec<'a> {
         let saved = (
             std::mem::take(&mut self.frames),
             std::mem::replace(&mut self.variables, vec![Value::Null; request.declares]),
-            std::mem::replace(&mut self.var_slots, request.var_slots.clone()),
+            std::mem::replace(&mut self.var_slots, var_slots),
             std::mem::replace(&mut self.msg_bufs, msg_bufs),
             std::mem::replace(&mut self.msg_slots, msg_slots),
             std::mem::take(&mut self.sends),
@@ -10364,6 +10600,12 @@ impl<'a> Exec<'a> {
         );
         let place = (std::mem::replace(&mut self.marked, marked), self.at.take());
         let unchecked = std::mem::take(&mut self.unchecked);
+        // (a nested one is of its body's)
+        let one_set = self.one_set;
+        let running = request.tells.then(|| self.running.replace((function, name.to_string(), sub.places.clone())));
+        if name.starts_with(IN_STORED) {
+            self.one_set = request.one_set;
+        }
         FN_DEPTH.with(|c| c.set(depth + 1));
         let call = self.save_enter(SaveKind::Call);
         let tables = local::frame_mark();
@@ -10377,6 +10619,10 @@ impl<'a> Exec<'a> {
         let stopped_at = self.at;
         (self.marked, self.at) = place;
         self.unchecked = unchecked;
+        self.one_set = one_set;
+        if let Some(around) = running {
+            self.running = around;
+        }
         (self.needs, self.sort_fields, self.keyed_contexts) = reads;
         self.frames = saved.0;
         self.variables = saved.1;
@@ -10401,7 +10647,7 @@ impl<'a> Exec<'a> {
                 return Err("an error of a procedure past its first row - unconverted".into());
             }
             let place = sub.places.iter().find(|p| Some(p.2) == stopped_at).map(|p| (p.0, p.1));
-            SUB_TRAIL.with(|t| t.borrow_mut().push(Left { function, name: name.to_string(), at: stopped_at, place }));
+            left(Left { function, name: name.to_string(), at: stopped_at, place, again: false }, &sub.places);
             return Err(e);
         }
         Ok(sends)
@@ -10419,9 +10665,24 @@ impl<'a> Exec<'a> {
         if FN_DEPTH.with(|c| c.get()) >= 48 {
             return Err("too many levels of function recursion".into());
         }
-        let qname = if pkg.is_empty() { name.to_string() } else { format!("{}.{}", pkg, name) };
-        let (file, ps) = (self.file, self.page_size);
-        let called = called_routine(file, ps, false, &qname)?;
+        // (an address may have been another call's, since gone)
+        let is_it = |k: &&KnownFunction| {
+            let of = k.0.routine.name.strip_prefix(IN_STORED).unwrap_or_default();
+            match pkg {
+                "" => of == name,
+                _ => of.strip_suffix(name).and_then(|p| p.strip_suffix('.')) == Some(pkg),
+            }
+        };
+        let (called, reads) = match self.known.get(&(name.as_ptr() as usize)).filter(is_it) {
+            Some(known) => known.clone(),
+            None => {
+                let qname = if pkg.is_empty() { name.to_string() } else { format!("{}.{}", pkg, name) };
+                let called = called_routine(self.file, self.page_size, false, &qname)?;
+                let reads = if called.deterministic { None } else { steady_function(self.file, self.page_size, &qname) };
+                self.known.insert(name.as_ptr() as usize, (called.clone(), reads.clone()));
+                (called, reads)
+            }
+        };
         // UdfCallNode::pass2: a DETERMINISTIC one whose arguments read
         // nothing is called once
         let once = (called.deterministic && self.copies == 0 && args.iter().all(is_constant)).then_some(name.as_ptr() as usize);
@@ -10429,12 +10690,12 @@ impl<'a> Exec<'a> {
         if let Some((_, v)) = kept.as_ref().filter(|(when, _)| *when == self.write_seq || self.frames.is_empty()) {
             return Ok(v.clone());
         }
-        let input = self.input_of(&called.routine, &qname, args)?;
+        let input = self.input_of(&called.routine, called.routine.name.strip_prefix(IN_STORED).unwrap_or_default(), args)?;
+        self.one_set_sent(true, &called.routine.request, &input)?;
         // (one that only reads what the request has not written to answers the
         // same to the same arguments; what reads nothing is as soon run)
-        let steady = (!called.deterministic && !self.as_begun)
-            .then(|| steady_function(file, ps, &qname))
-            .flatten()
+        let steady = reads
+            .filter(|_| !self.as_begun)
             .filter(|reads| !reads.is_empty() && !reads.iter().any(|r| self.overlay.contains_key(r) || self.stored.contains(r)));
         let key = steady.map(|_| (std::rc::Rc::as_ptr(&called) as usize, format!("{:?}", input)));
         if let Some(v) = key.as_ref().and_then(|k| self.steady_values.get(k)) {
@@ -10449,6 +10710,7 @@ impl<'a> Exec<'a> {
             self.change_seen();
         }
         let v = out?.into_iter().next().unwrap_or(Value::Null);
+        self.one_set_sent(true, &called.routine.request, std::slice::from_ref(&v))?;
         // (how long the engine keeps the value hangs on where the call stands:
         // in a query's condition, or under an operator of a SET, it is worked
         // out anew; bare there, and outside any row, it is not - measured. It matters to a function that is not what it says it is)
@@ -10516,6 +10778,7 @@ impl<'a> Exec<'a> {
         let (file, ps) = (self.file, self.page_size);
         let called = called_routine(file, ps, true, name)?;
         let input = self.input_of(&called.routine, name, args)?;
+        self.one_set_sent(true, &called.routine.request, &input)?;
         let steady = (!self.as_begun)
             .then(|| steady_routine(file, ps, &Callee::Procedure(name.to_string())))
             .flatten()
@@ -10533,6 +10796,7 @@ impl<'a> Exec<'a> {
             self.change_seen();
         }
         let rows = rows_sent(out?);
+        rows.iter().try_for_each(|r| self.one_set_sent(true, &called.routine.request, r))?;
         if let Some(k) = key.filter(|_| self.steady_rows.len() + self.steady_kept + rows.len() < KEPT_VALUES) {
             self.steady_kept += rows.len();
             self.steady_rows.insert(k, rows.clone());
@@ -10602,14 +10866,26 @@ impl<'a> Exec<'a> {
                     Raised::Plain => None,
                     Raised::Message(e) => match self.eval(e)? {
                         Value::Null => None,
-                        Value::Text(m) if m.is_ascii() && m.len() < 1000 => Some(m).filter(|m| !m.is_empty()),
+                        Value::Text(m) if (m.is_ascii() || self.one_set) && m.len() < 1000 => Some(m).filter(|m| !m.is_empty()),
                         _ => Some(MESSAGE_NOT_FORMED.to_string()),
                     },
                     Raised::Values(values) => {
+                        let mut given = Vec::with_capacity(values.len());
                         for v in values {
-                            self.eval(v)?;
+                            given.push(match self.eval(v)? {
+                                Value::Null => Some("*** null ***".to_string()),
+                                Value::Text(t) if t.is_ascii() || self.one_set => Some(t),
+                                v @ (Value::Int(_) | Value::Scaled(..) | Value::Int128(..) | Value::Date(_) | Value::Time(_) | Value::Timestamp(..)) => Some(v.render()),
+                                _ => None,
+                            });
                         }
-                        Some(MESSAGE_NOT_FORMED.to_string())
+                        let given: Option<Vec<String>> = given.into_iter().collect();
+                        let (_, text) = self.exception_of(name).unwrap_or_default();
+                        match given {
+                            Some(given) if given.len() < 10 && !text.is_empty() => Some(formatted(&text, &given)).filter(|m| m.len() < 1000),
+                            _ => None,
+                        }
+                        .or(Some(MESSAGE_NOT_FORMED.to_string()))
                     }
                 };
                 return Err(match message {
@@ -11354,7 +11630,7 @@ impl<'a> Exec<'a> {
                             self.save_rollback(block + 1);
                             let mut trail = SUB_TRAIL.with(|t| t.take());
                             // (the body's own place: under no name)
-                            trail.push(Left { function: false, name: String::new(), at: self.at, place: None });
+                            trail.push(Left { function: false, name: String::new(), at: self.at, place: None, again: true });
                             self.leaving = None;
                             self.continuing = None;
                             // (req_last_xcp: until the handler is done)
@@ -15582,7 +15858,11 @@ impl<'a> Exec<'a> {
     fn save_leave(&mut self, at: usize) {
         while self.saves.len() > at {
             let save = self.saves.pop().expect("a savepoint");
-            if save.started {
+            // (one under which no page was written leaves nothing of itself)
+            let idle = self.page_ops.len() > self.stood.1 && matches!(self.page_ops.last(), Some(PageOp::Save(SaveOp::Start)));
+            if save.started && idle {
+                self.page_ops.pop();
+            } else if save.started {
                 self.page_ops.push(PageOp::Save(SaveOp::Release));
             }
             if save.started && save.changed {
@@ -16368,6 +16648,10 @@ impl<'a> Exec<'a> {
             let mut t = parse_trigger_in(self.file, self.page_size, &bytes, &debug).map_err(|e| format!("trigger {}: {}{}", name.trim_end(), e, if e.ends_with("unconverted") { "" } else { " - unconverted" }))?;
             (t.name, t.sequence, t.kind) = (name.trim_end().to_string(), sequence, *kind);
             t.system = check || action;
+            t.one_set = trigger_of_one_set(self.file, self.page_size, relation, &t);
+            if t.wide && !t.one_set {
+                return no("a trigger with text that is not ASCII, of several sets");
+            }
             pending_defaults |= !t.column_vars.is_empty();
             if check {
                 checks.push(triggers.len());
@@ -16701,17 +16985,33 @@ impl<'a> Exec<'a> {
         for t in w.triggers.iter().filter(|t| t.fires(before, action) && alone.as_ref().is_none_or(|n| *n == t.name)) {
             let frames = vec![frame(0, old), frame(1, new_row.as_deref())];
             let unchecked = std::mem::take(&mut self.unchecked);
+            let SubNeeds { needs, marked, var_slots, .. } = t
+                .once
+                .get_or_init(|| {
+                    let wanted: Vec<u32> = t.places.iter().map(|p| p.2).collect();
+                    SubNeeds {
+                        needs: request_needs(&t.body),
+                        marked: statement_offsets(&t.body, &t.order, &wanted).unwrap_or_default().into(),
+                        msg_slots: Default::default(),
+                        var_slots: t.var_slots.clone().into(),
+                    }
+                })
+                .clone();
+            // (one fired alone keeps its place for who asked)
+            let place = alone.is_none().then(|| (std::mem::replace(&mut self.marked, marked), self.at.take()));
+            let caught = self.caught.take();
             let saved = (
                 std::mem::replace(&mut self.frames, frames),
                 std::mem::replace(&mut self.variables, vec![Value::Null; t.declares]),
-                std::mem::replace(&mut self.var_slots, t.var_slots.clone()),
+                std::mem::replace(&mut self.var_slots, var_slots),
                 std::mem::replace(&mut self.affected, Affected::default()),
                 std::mem::replace(&mut self.trigger_action, action),
                 std::mem::replace(&mut self.var_defaults, t.defaults.clone()),
                 std::mem::replace(&mut self.for_depth, 0),
                 (self.leaving.take(), self.continuing.take()),
             );
-            let outer_needs = std::mem::replace(&mut self.needs, request_needs(&t.body));
+            let outer_needs = std::mem::replace(&mut self.needs, needs);
+            let outer_set = std::mem::replace(&mut self.one_set, t.one_set);
             self.trigger_depth += 1;
             // the trigger's request runs under a savepoint of its own, and
             // an error it ends in undoes that before it goes on up (EXE_start)
@@ -16725,6 +17025,12 @@ impl<'a> Exec<'a> {
             self.end_tables(tables);
             self.trigger_depth -= 1;
             self.needs = outer_needs;
+            self.one_set = outer_set;
+            self.caught = caught;
+            let stopped_at = self.at;
+            if let Some(place) = place {
+                (self.marked, self.at) = place;
+            }
             let frames = std::mem::replace(&mut self.frames, saved.0);
             self.variables = saved.1;
             self.unchecked = unchecked;
@@ -16743,8 +17049,12 @@ impl<'a> Exec<'a> {
                 // the error left, then each one around it on a line of its
                 // own. A trigger of the system's has no line and column to
                 // name; a user's has, and is not named here.
-                if !t.system && e != CHECK_VIOLATED && !e.ends_with(IN_TRIGGER) && names_a_record(&e) {
-                    e += IN_TRIGGER;
+                if !t.system && alone.is_none() {
+                    match t.places.iter().find(|p| Some(p.2) == stopped_at).map(|p| (p.0, p.1)) {
+                        None if e.ends_with(IN_TRIGGER) || !is_runtime_error(&e) => {}
+                        None => e += IN_TRIGGER,
+                        place => left(Left { function: false, name: format!("{OF_TRIGGER}{}", t.name), at: stopped_at, place, again: false }, &t.places),
+                    }
                 }
                 if t.system && is_runtime_error(&e) {
                     let schema = w.quoted.split('.').next().unwrap_or("");
@@ -18458,6 +18768,7 @@ impl<'a> Exec<'a> {
             Expr::RowCount => Value::Int(self.affected.count()),
             Expr::SessionName(verb) => SESSION_NAMES.get().map_or(Value::Null, |f| Value::Text(f(*verb == blr::CURRENT_ROLE))),
             Expr::Connection => CONNECTION.with(|c| c.get()).map_or(Value::Null, Value::Int),
+            Expr::ErrInfo(kind @ (8 | 9)) => self.error_told(*kind == 9)?,
             Expr::ErrInfo(kind) => {
                 let (_, gds, sql, state) = match &self.caught {
                     Some((e, _)) => identity_of(e)?,
@@ -18529,6 +18840,7 @@ impl<'a> Exec<'a> {
             // nested UPPERs never finished: deepexpr)
             Expr::CaseMap(up, inner) => match self.eval(inner)? {
                 Value::Null => Value::Null,
+                Value::Text(t) if !t.is_ascii() && self.one_set => Value::Text(fire_crab_ods::intl::simple_case(&t, *up)),
                 Value::Text(t) if !t.is_ascii() => {
                     return Err("case mapping over non-ASCII text unconverted".into());
                 }
@@ -18941,6 +19253,7 @@ impl<'a> Exec<'a> {
                         (blr::DT_TIMESTAMP, Value::Timestamp(..)) | (blr::DT_SQL_DATE, Value::Date(_)) | (blr::DT_SQL_TIME, Value::Time(_)) => v,
                         (blr::DT_SQL_DATE, Value::Timestamp(d, _)) => Value::Date(*d),
                         (blr::DT_SQL_TIME, Value::Timestamp(_, t)) => Value::Time(*t),
+                        (_, Value::Text(_)) => coerce_temporal(v, Some(slot))?,
                         _ => return Err("cast to a date or a time unconverted for this value".into()),
                     },
                     blr::DT_INT128 => {
@@ -19138,6 +19451,11 @@ impl<'a> Exec<'a> {
                 let vals = args.iter().map(|a| self.eval(a)).collect::<Result<Vec<_>, _>>()?;
                 let v = match name.as_str() {
                     "RDB$GET_CONTEXT" | "RDB$SET_CONTEXT" => local::context_function(name == "RDB$SET_CONTEXT", &vals)?,
+                    // (the first character of a UTF8 text, moved to ASCII)
+                    "ASCII_VAL" if self.one_set && matches!(vals.first(), Some(Value::Text(t)) if t.chars().next().is_some_and(|c| !c.is_ascii())) => {
+                        return Err(NOT_TRANSLITERATED.into());
+                    }
+                    "CONTAINING" | "LIKE" | "SIMILAR" => self.searched(name, &args[0], &vals)?,
                     _ => sys_fn(name, &vals)?,
                 };
                 if matches!(name.as_str(), "MAXVALUE" | "MINVALUE") { self.of_list_type(args, v, false)? } else { v }
@@ -19367,6 +19685,37 @@ impl<'a> Exec<'a> {
             Some(st) => (coll::icu_canonical(&value, st), coll::icu_canonical(&pattern, st)),
             None => (value, pattern),
         }
+    }
+
+    /// `<value> CONTAINING`, `LIKE .. ESCAPE` and `SIMILAR TO`, as functions
+    /// (the value, the pattern, the escape).
+    fn searched(&mut self, name: &str, of: &Expr, args: &[Value]) -> Result<Value, String> {
+        if args.iter().any(|a| matches!(a, Value::Null)) {
+            return Ok(Value::Null);
+        }
+        let mut texts = Vec::with_capacity(3);
+        for a in args {
+            match a {
+                Value::Text(t) if t.is_ascii() || self.one_set => texts.push(&t[..]),
+                _ => return Err(format!("{name} over this value unconverted")),
+            }
+        }
+        if self.slot_ttype(of) >> 8 != 0 {
+            return Err(format!("{name} under a collation unconverted"));
+        }
+        let escape = match texts.get(2).map(|e| (e.chars().next(), e.chars().count())) {
+            None => None,
+            Some((Some(c), 1)) => Some(c),
+            Some(_) => return Err("an escape that is not one character unconverted".into()),
+        };
+        Ok(Value::Bool(match name {
+            "CONTAINING" => {
+                let up = |t: &str| fire_crab_ods::intl::simple_case(t, true);
+                up(texts[0]).contains(&up(texts[1]))
+            }
+            _ => SEARCH.get().ok_or("a search the server does not lend - unconverted")?(name == "LIKE", texts[0], texts[1], escape)
+                .ok_or("a pattern that is not one - unconverted")?,
+        }))
     }
 
     fn bool_eval(&mut self, b: &Bool) -> Result<Option<bool>, String> {
@@ -21717,6 +22066,41 @@ fn odd_text(file: &fire_crab_ods::Image, page_size: usize, table: &str) -> bool 
     })
 }
 
+/// The text type of UTF8 in its own order.
+const UTF8: u16 = 4;
+
+/// Is every text of this relation of UTF8? (The system's hold names.)
+fn utf8_relation(file: &fire_crab_ods::Image, page_size: usize, table: &str) -> bool {
+    use fire_crab_ods::format::dtype::{BLOB, TEXT, VARYING};
+    if ["RDB$", "MON$", "SEC$"].iter().any(|p| table.starts_with(p)) || local::declared(table).is_some() {
+        return true;
+    }
+    fire_crab_ods::memo::memo(file, "exe::utf8_relation", table, || {
+        resolve_relation(file, page_size, table).is_some_and(|rel| {
+            relation_or_system_formats(file, page_size, rel, table).iter().all(|(_, descs)| {
+                descs.iter().all(|d| match d.dtype {
+                    TEXT | VARYING => d.sub_type == UTF8 as i16,
+                    BLOB => d.sub_type != 1 || d.scale == UTF8 as i8 && d.flags >> 8 == 0,
+                    _ => true,
+                })
+            })
+        })
+    })
+}
+
+/// Finds out [Request::one_set], once the views it reads and the procedures
+/// it calls are there.
+pub fn settle_text(file: &fire_crab_ods::Image, page_size: usize, req: &mut Request) {
+    let all = |r: &Request| !r.foreign && views::relations_named(&r.body).iter().all(|t| utf8_relation(file, page_size, t));
+    req.one_set = all(req)
+        && req.subs.iter().all(|s| if s.name.starts_with(IN_STORED) { s.request.one_set } else { all(&s.request) });
+}
+
+/// ...of a trigger of `table`.
+pub fn trigger_of_one_set(file: &fire_crab_ods::Image, page_size: usize, table: &str, t: &Trigger) -> bool {
+    !t.foreign && utf8_relation(file, page_size, table) && views::relations_named(&t.body).iter().all(|t| utf8_relation(file, page_size, t))
+}
+
 /// A computed column's expression, the views and procedures its subqueries
 /// read found as [settled] finds a body's.
 fn settled_value(file: &fire_crab_ods::Image, page_size: usize, blr: &[u8]) -> Result<Expr, String> {
@@ -21739,6 +22123,10 @@ fn settled_value(file: &fire_crab_ods::Image, page_size: usize, blr: &[u8]) -> R
         streamed: text.contains("Procedure {"),
         may_write: false,
         only_here: false,
+        tells: false,
+        wide: false,
+        foreign: true,
+        one_set: false,
         kept: TreeFacts::default(),
     };
     match settled(file, page_size, request)?.body {
@@ -21762,6 +22150,7 @@ fn settled(file: &fire_crab_ods::Image, page_size: usize, mut request: Request) 
         // (the caller may keep no generators)
         return Err("nested function uses a generator".into());
     }
+    settle_text(file, page_size, &mut request);
     Ok(request)
 }
 
@@ -21910,7 +22299,7 @@ fn function_args(file: &fire_crab_ods::Image, page_size: usize, name: &str) -> R
 /// caller evaluates it in the current context (so a keyword default such as
 /// CURRENT_DATE would resolve too, though only literals are stored today).
 fn parse_default_expr(blr: &[u8]) -> Result<Expr, String> {
-    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr, i: 0, long_literals: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, recursing: false, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names: None, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Unnamed, locals: local::Locals::new() };
+    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr, i: 0, long_literals: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, recursing: false, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names: None, rule: None, wide: false, foreign: false, tells: false, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Unnamed, locals: local::Locals::new() };
     if !p.version5()? {
         return Err("default value not blr_version5".into());
     }

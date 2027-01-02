@@ -4736,6 +4736,25 @@ impl<'a> P<'a> {
             Tok::Ident(x) if x == "GDSCODE" => Val::ErrInfo(3),
             Tok::Ident(x) if x == "SQLCODE" => Val::ErrInfo(4),
             Tok::Ident(x) if x == "SQLSTATE" => Val::ErrInfo(7),
+            // RDB$ERROR(<what>), in a body
+            Tok::Ident(x) if x == "RDB$ERROR" && self.t.get(self.i + 1) == Some(&Tok::LParen) => {
+                let kind = match self.t.get(self.i + 2)? {
+                    Tok::Ident(w) => match &w[..] {
+                        "GDSCODE" => 3,
+                        "SQLCODE" => 4,
+                        "SQLSTATE" => 7,
+                        "EXCEPTION" => 8,
+                        "MESSAGE" => 9,
+                        _ => return None,
+                    },
+                    _ => return None,
+                };
+                if self.t.get(self.i + 3) != Some(&Tok::RParen) {
+                    return None;
+                }
+                self.i += 3;
+                Val::ErrInfo(kind)
+            }
             Tok::Ident(x) if x == "CURRENT_CONNECTION" => Val::CurrentConnection,
             Tok::Ident(x) if x == "CURRENT_TRANSACTION" => Val::CurrentTransaction,
             // a session context word, NOT a column: compiled as a field it
