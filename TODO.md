@@ -261,9 +261,10 @@ qa/upstream-refusals.py DIR` lists each test's first refusal by its shape.
       hashed head under a FULL link, a WHERE comparison carried into a FULL river; explained trees of two-stream
       FULL joins and FULL last links since 2026-12-26, of chains a FULL pair heads since 2026-12-26, 220 of 300
       - not yet such a chain under a WHERE); MERGE; DISTINCT, subqueries, unions, INSERT / MERGE, a `?` filter.
-- [ ] THE PLAN LINES since v0.5.105 (`qa/serve-real-planlines.sh`): one table's are the engine's. Left: joins, which are
-      to be ported the same way (`InnerJoin.cpp`, `OuterJoin.cpp`, the rivers) over `crates/opt/src/retrieval.rs` - most of
-      the upstream plan tests that still fail; FIRST n over a LEFT JOIN in its order; a view joined to a table; the plan
+- [ ] THE PLAN LINES since v0.5.105 (`qa/serve-real-planlines.sh`): one table's and those of a join of
+      tables (`crates/opt/src/rivers.rs`) are the engine's. Left: a join with views, derived tables or subqueries among its
+      streams (`joins.py .. views` and `.. queries` make such), NATURAL and USING; an explained plan from the same rivers,
+      with its sorts and aggregates (left unanswered where the line was corrected); a tree of joins without a chain; the plan
       of an EXECUTE BLOCK and of `INSERT .. RETURNING (subquery)`; an aggregate DISTINCT over an index.
 - [ ] THE INDEXES THE EXECUTOR READS (`crates/exe/src/bands.rs`): not those under an ICU collation, of FLOAT and DECFLOAT,
       of zoned times, nor partial ones; never two for one AND; a join's inner side is looked up by one number only

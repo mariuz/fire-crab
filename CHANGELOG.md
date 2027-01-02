@@ -238,10 +238,16 @@ The upstream suite: 1271 of 2893.
 - **Converted**: the legacy plan of a whole statement is put together from those of its parts
   (`crates/wire/src/plan_lines.rs`): derived tables, CTEs, views, unions, DISTINCT, subqueries each under its own line,
   semi-joins, UPDATE and DELETE.
+- **Converted**: the order, the nesting and the kind (loops, hashes) of a join of tables are the engine's
+  (`InnerJoin.cpp`, `OuterJoin.cpp`, `Optimizer.cpp`; `crates/opt/src/rivers.rs`): inner, outer, full and crossed ones,
+  lists, under ORDER BY, GROUP BY and FIRST. Not yet those of views, derived tables and subqueries.
+- **Converted**: a join in parentheses on the right of a join (`A LEFT JOIN (B JOIN C ON ..) ON ..`), run as the chain with
+  the same rows (`crates/wire/src/joins.rs`); one with an outer join between two such joins has none and is refused.
+- **Converted**: the explained plan of one table's read has the scans the optimizer chose, with their bounds.
 - **Converted**: a result of more columns than the client's buffer describes is described in parts, as the client asks on.
 - **Converted**: `CREATE INDEX .. WHERE <boolean column>`, `NOT` and `IS TRUE` of one.
-- Gate: `planlines` - 318 statements and 1,100 random ones planned on both servers, and the rows of 1,250 random
-  conditions over indexes of every kind.
+- Gate: `planlines` - 318 statements and 1,100 random ones planned on both servers, 480 random joins, the rows of 150
+  more, and the rows of 1,250 random conditions over indexes of every kind.
 
 ## v0.5.104 — 2027-01-02
 

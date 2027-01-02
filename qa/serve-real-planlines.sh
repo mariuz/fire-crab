@@ -10,6 +10,11 @@
 #      copy of it: every line must be the engine's.
 #   2. the same over statements made at random (qa/planlines/statements.py),
 #      on tables of 0, 3, 40 and 3000 rows: the choice turns on the numbers.
+#      ...and over joins made at random (qa/planlines/joins.py) of tables of
+#      1 to 20000 rows: inner, outer and crossed ones, lists, trees in
+#      parentheses. The order of the tables, loops or hashes, and the index
+#      of each (crates/opt/src/rivers.rs) are the engine's; and THE ROWS of
+#      such joins over small tables.
 #   3. THE ROWS of conditions made at random (qa/planlines/rows.py) over
 #      single, compound, descending and expression indexes of every type of
 #      column: an index read by too narrow a part of its keys loses rows and
@@ -50,6 +55,14 @@ for r in 0:14 3:14 40:17 3000:14 3000:18; do
     python3 "$HERE/planlines/statements.py" "${r%:*}" "${r#*:}" > "$T/all.sql"
     plans "$T/all.sql"; ask "statements-${r%:*}-${r#*:}" 200 '^ *PLAN '
 done
+for s in 31 32 33 34; do
+    python3 "$HERE/planlines/joins.py" 120 "$s" chains > "$T/all.sql"
+    sed -n '/^-- settle$/q;p' "$T/all.sql" > "$T/setup.sql"; sed '1,/^-- settle$/d' "$T/all.sql" > "$T/query.sql"
+    ask "joins-$s" 120 '^ *PLAN '
+done
+python3 "$HERE/planlines/joins.py" 150 41 chains rows > "$T/all.sql"
+sed -n '/^-- settle$/q;p' "$T/all.sql" > "$T/setup.sql"; sed '1,/^-- settle$/d' "$T/all.sql" > "$T/query.sql"
+ask joined-rows 150 '^ *[0-9]+( |$)'
 for s in 1 5 11 18 23; do
     python3 "$HERE/planlines/rows.py" "$s" 300 > "$T/all.sql"
     halves "$T/all.sql"; ask "rows-$s" 250 'Records affected'

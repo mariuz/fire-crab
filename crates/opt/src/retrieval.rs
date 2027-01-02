@@ -64,7 +64,12 @@ pub enum Op {
 #[derive(Clone, PartialEq, Debug)]
 pub struct Val {
     pub text: String,
-    pub refers: bool,
+    /// the streams it names columns of, one bit each
+    pub streams: u32,
+    /// those whose missing side leaves it NULL (ignoreNulls)
+    pub nulls: u32,
+    /// it may be known although a part of it is NULL (possiblyUnknown)
+    pub unknown: bool,
     pub field: bool,
     /// a literal or a parameter
     pub plain: bool,
@@ -87,8 +92,41 @@ pub enum Bool {
     Between(Val, Val, Val),
     List(Val, Vec<Val>),
     Missing(Val),
-    /// one no index answers, by its text
-    Other(String),
+}
+
+impl Val {
+    fn of(text: String, parts: &[&Val]) -> Val {
+        Val {
+            text,
+            streams: parts.iter().fold(0, |m, v| m | v.streams),
+            nulls: parts.iter().fold(0, |m, v| m | v.nulls),
+            unknown: parts.iter().any(|v| v.unknown),
+            field: false,
+            plain: false,
+            kind: Kind::Other,
+        }
+    }
+
+    fn plain(text: String, kind: Kind) -> Val {
+        Val { text, streams: 0, nulls: 0, unknown: false, field: false, plain: true, kind }
+    }
+
+    fn named(text: String, stream: usize, field: bool) -> Val {
+        Val { text: format!("{}{text}", mark(stream)), streams: 1 << stream, nulls: 1 << stream, unknown: false, field, plain: false, kind: Kind::Other }
+    }
+
+    /// Its text where `stream` is the only one there is.
+    fn local(&self, stream: usize) -> std::borrow::Cow<'_, str> {
+        if stream == 0 {
+            return self.text.as_str().into();
+        }
+        self.text.replace(&mark(stream), "").into()
+    }
+}
+
+/// What stands before a name of the stream (the first one's stand alone).
+fn mark(stream: usize) -> String {
+    if stream == 0 { String::new() } else { format!("\u{3}{stream}\u{4}") }
 }
 
 /// The table's indexes, in the order of their ids.
@@ -255,10 +293,32 @@ fn computed_columns(file: &Image, page_size: usize, table: &str) -> Vec<(String,
 /// The names a statement's text may have for the table: itself, its alias, its
 /// columns, and the computed ones with what they stand for.
 pub struct Names {
+    streams: Vec<Stream>,
+}
+
+#[derive(Clone)]
+struct Stream {
     table: String,
     alias: Option<String>,
     columns: Vec<(String, u8)>,
+    /// the character set and collation of each
+    sets: Vec<i16>,
     computed: Vec<(String, String)>,
+}
+
+/// A FROM as it is written: the tables by their places in the text.
+#[derive(Clone, Debug)]
+pub enum From {
+    Table(usize),
+    Join(Box<From>, JoinKind, Box<From>, Option<Bool>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum JoinKind {
+    Inner,
+    Left,
+    Right,
+    Full,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -325,26 +385,43 @@ struct Reader<'a> {
     at: usize,
     names: &'a Names,
     depth: usize,
+    /// the stream whose computed column is read
+    only: Option<usize>,
 }
 
 impl Names {
     pub fn new(file: &Image, page_size: usize, table: &str, alias: Option<&str>) -> Result<Names, String> {
+        let mut names = Names { streams: Vec::new() };
+        names.add(file, page_size, table, alias)?;
+        Ok(names)
+    }
+
+    pub fn none() -> Names {
+        Names { streams: Vec::new() }
+    }
+
+    /// One more stream, known by its number.
+    pub fn add(&mut self, file: &Image, page_size: usize, table: &str, alias: Option<&str>) -> Result<(), String> {
         let rel = resolve_relation(file, page_size, table).ok_or_else(|| format!("no table {table}"))?;
         let formats = match system_relation_formats(file, page_size, table) {
             Some(f) if rel < 128 => f,
             _ => format::relation_formats(file, page_size, rel),
         };
         let descs = formats.iter().max_by_key(|(n, _)| *n).map(|(_, d)| d.clone()).unwrap_or_default();
-        let columns: Vec<(String, u8)> = relation_columns(file, page_size, table)
+        let (columns, sets) = relation_columns(file, page_size, table)
             .into_iter()
-            .map(|c| (c.name, descs.get(c.field_id as usize).map_or(0, |d| d.dtype)))
-            .collect();
+            .map(|c| {
+                let d = descs.get(c.field_id as usize);
+                ((c.name, d.map_or(0, |d| d.dtype)), d.map_or(0, |d| d.sub_type))
+            })
+            .unzip();
         let computed = if rel < 128 { Vec::new() } else { computed_columns(file, page_size, table) };
-        Ok(Names { table: table.to_string(), alias: alias.map(str::to_string), columns, computed })
+        self.streams.push(Stream { table: table.to_string(), alias: alias.map(str::to_string), columns, sets, computed });
+        Ok(())
     }
 
     fn reader(&self, text: &str) -> Result<Reader<'_>, String> {
-        Ok(Reader { toks: tokens(text)?, at: 0, names: self, depth: 0 })
+        Ok(Reader { toks: tokens(text)?, at: 0, names: self, depth: 0, only: None })
     }
 
     pub fn value(&self, text: &str) -> Result<Val, String> {
@@ -355,10 +432,50 @@ impl Names {
     }
 
     pub fn conjuncts(&self, text: &str) -> Result<Vec<Bool>, String> {
+        Ok(distribute(decompose(self.boolean(text)?)))
+    }
+
+    /// The tables and aliases of a FROM, in the order of the text.
+    pub fn from_tables(text: &str) -> Result<Vec<(String, Option<String>)>, String> {
+        let none = Names::none();
+        let mut r = none.reader(text)?;
+        let mut found = Vec::new();
+        r.from_list(&mut found, false)?;
+        Ok(found)
+    }
+
+    /// The items of a FROM of these streams.
+    pub fn from_tree(&self, text: &str) -> Result<Vec<From>, String> {
+        self.reader(text)?.from_list(&mut Vec::new(), true)
+    }
+
+    /// Can the two be compared byte by byte (CVT2_get_binary_comparable_desc)?
+    pub fn comparable(&self, l: &Val, r: &Val) -> bool {
+        use format::dtype::{ARRAY, BLOB, BOOLEAN, TEXT, VARYING};
+        let of = |v: &Val| {
+            if !v.field {
+                return None;
+            }
+            let n = v.streams.trailing_zeros() as usize;
+            let k = self.streams[n].columns.iter().position(|(c, _)| *c == v.local(n))?;
+            Some((self.streams[n].columns[k].1, self.streams[n].sets[k]))
+        };
+        let (Some((l, a)), Some((r, b))) = (of(l), of(r)) else { return true };
+        let text = |d: u8| matches!(d, TEXT | VARYING);
+        if [l, r].iter().any(|d| matches!(*d, BLOB | ARRAY)) {
+            return false;
+        }
+        if text(l) && text(r) {
+            return a == b;
+        }
+        (l == BOOLEAN) == (r == BOOLEAN)
+    }
+
+    pub fn boolean(&self, text: &str) -> Result<Bool, String> {
         let mut r = self.reader(text)?;
         let b = r.or()?;
         r.end()?;
-        Ok(distribute(decompose(b)))
+        Ok(b)
     }
 
     /// The key of an ORDER BY: a column, or an expression.
@@ -379,8 +496,8 @@ impl Names {
         Ok((v, desc, nulls))
     }
 
-    fn dtype(&self, column: &str) -> u8 {
-        self.columns.iter().find(|(n, _)| n == column).map_or(0, |(_, d)| *d)
+    pub(crate) fn dtype(&self, stream: usize, column: &str) -> u8 {
+        self.streams[stream].columns.iter().find(|(n, _)| n == column).map_or(0, |(_, d)| *d)
     }
 }
 
@@ -389,6 +506,101 @@ impl Reader<'_> {
         match self.toks.get(self.at) {
             None => Ok(()),
             Some(t) => Err(format!("unexpected {t:?}")),
+        }
+    }
+
+    fn from_list(&mut self, found: &mut Vec<(String, Option<String>)>, ons: bool) -> Result<Vec<From>, String> {
+        let mut list = vec![self.from_item(found, ons)?];
+        while self.sign(",") {
+            list.push(self.from_item(found, ons)?);
+        }
+        self.end()?;
+        Ok(list)
+    }
+
+    /// A table with the joins after it. Without `ons` the conditions are
+    /// passed over: their names are not known yet.
+    fn from_item(&mut self, found: &mut Vec<(String, Option<String>)>, ons: bool) -> Result<From, String> {
+        let mut l = self.from_primary(found, ons)?;
+        loop {
+            let cross = self.word("CROSS");
+            let kind = match () {
+                _ if self.word("LEFT") => JoinKind::Left,
+                _ if self.word("RIGHT") => JoinKind::Right,
+                _ if self.word("FULL") => JoinKind::Full,
+                _ => JoinKind::Inner,
+            };
+            let said = kind != JoinKind::Inner && { self.word("OUTER"); true } || kind == JoinKind::Inner && self.word("INNER");
+            if !self.word("JOIN") {
+                return if cross || said { Err("JOIN expected".into()) } else { Ok(l) };
+            }
+            // (`a JOIN b JOIN c ON .. ON ..`)
+            let r = if cross { self.from_primary(found, ons)? } else { self.from_operand(found, ons)? };
+            let on = match cross {
+                true => None,
+                false if !self.word("ON") => return Err("a join without ON".into()),
+                false if ons => Some(self.or()?),
+                false => {
+                    self.pass_condition();
+                    None
+                }
+            };
+            l = From::Join(Box::new(l), kind, Box::new(r), on);
+        }
+    }
+
+    fn from_operand(&mut self, found: &mut Vec<(String, Option<String>)>, ons: bool) -> Result<From, String> {
+        let one = self.from_primary(found, ons)?;
+        match self.toks.get(self.at) {
+            Some(Tok::Word(w)) if w == "ON" => Ok(one),
+            _ => Err("a join before its ON".into()),
+        }
+    }
+
+    fn from_primary(&mut self, found: &mut Vec<(String, Option<String>)>, ons: bool) -> Result<From, String> {
+        if self.sign("(") {
+            let f = self.from_item(found, ons)?;
+            return if self.sign(")") { Ok(f) } else { Err("a parenthesis of a FROM".into()) };
+        }
+        let name = |r: &mut Self| match r.toks.get(r.at) {
+            Some(Tok::Word(w) | Tok::Quoted(w)) => {
+                r.at += 1;
+                Ok(w.clone())
+            }
+            _ => Err("a table expected".to_string()),
+        };
+        let mut table = name(self)?;
+        while self.sign(".") {
+            table = name(self)?;
+        }
+        if matches!(self.toks.get(self.at), Some(Tok::Sign("("))) {
+            return Err("a procedure or a function".into());
+        }
+        let said = self.word("AS");
+        let alias = match self.toks.get(self.at) {
+            Some(Tok::Quoted(w)) => Some(w.clone()),
+            Some(Tok::Word(w)) if said || !matches!(w.as_str(), "ON" | "JOIN" | "LEFT" | "RIGHT" | "FULL" | "INNER" | "CROSS" | "NATURAL" | "USING") => Some(w.clone()),
+            _ => None,
+        };
+        self.at += alias.is_some() as usize;
+        found.push((table, alias));
+        Ok(From::Table(found.len() - 1))
+    }
+
+    /// Over a condition, to what ends it.
+    fn pass_condition(&mut self) {
+        let mut depth = 0;
+        while let Some(t) = self.toks.get(self.at) {
+            match t {
+                Tok::Sign("(") => depth += 1,
+                Tok::Sign(")") if depth == 0 => return,
+                Tok::Sign(")") => depth -= 1,
+                Tok::Sign(",") if depth == 0 => return,
+                // (LEFT and RIGHT are functions too)
+                Tok::Word(w) if depth == 0 && matches!(w.as_str(), "JOIN" | "LEFT" | "RIGHT" | "FULL" | "INNER" | "CROSS" | "ON") && !matches!(self.toks.get(self.at + 1), Some(Tok::Sign("("))) => return,
+                _ => {}
+            }
+            self.at += 1;
         }
     }
 
@@ -432,7 +644,7 @@ impl Reader<'_> {
         let at = self.at;
         if self.sign("(") {
             if let Ok(b) = self.or() {
-                let op = |r: &Self| matches!(r.toks.get(r.at), Some(Tok::Sign(s)) if *s != ")" && *s != ",") || matches!(r.toks.get(r.at), Some(Tok::Word(w)) if !matches!(w.as_str(), "AND" | "OR"));
+                let op = |r: &Self| matches!(r.toks.get(r.at), Some(Tok::Sign(s)) if *s != ")" && *s != ",") || matches!(r.toks.get(r.at), Some(Tok::Word(w)) if !matches!(w.as_str(), "AND" | "OR" | "JOIN" | "LEFT" | "RIGHT" | "FULL" | "INNER" | "CROSS" | "ON"));
                 if self.sign(")") && !op(self) {
                     self.depth -= 1;
                     return Ok(b);
@@ -493,7 +705,7 @@ impl Reader<'_> {
             }
             // items that are columns are comparisons of their own
             // (InListBoolNode::decompose); one value is a comparison
-            let (of, mut values): (Vec<Val>, Vec<Val>) = list.into_iter().partition(|v| v.refers);
+            let (of, mut values): (Vec<Val>, Vec<Val>) = list.into_iter().partition(|v| v.streams != 0);
             let mut out = of.into_iter().map(|v| Bool::Cmp(Op::Eq, l.clone(), v)).reduce(|a, b| Bool::Or(Box::new(a), Box::new(b)));
             if !values.is_empty() {
                 let rest = if values.len() == 1 { Bool::Cmp(Op::Eq, l, values.remove(0)) } else { Bool::List(l, values) };
@@ -563,7 +775,7 @@ impl Reader<'_> {
             if matches!(*s, "+" | "*") && r.text < l.text {
                 (l, r) = (r, l);
             }
-            l = Val { text: format!("({} {s} {})", l.text, r.text), refers: l.refers || r.refers, field: false, plain: false, kind: Kind::Other };
+            l = Val::of(format!("({} {s} {})", l.text, r.text), &[&l, &r]);
         }
         Ok(l)
     }
@@ -581,7 +793,7 @@ impl Reader<'_> {
         match self.toks.get(self.at).cloned() {
             Some(Tok::Word(c) | Tok::Quoted(c)) => {
                 self.at += 1;
-                Ok(Val { text: format!("{} COLLATE {c}", v.text), refers: v.refers, field: false, plain: false, kind: Kind::Other })
+                Ok(Val::of(format!("{} COLLATE {c}", v.text), &[&v]))
             }
             _ => Err("COLLATE what".into()),
         }
@@ -590,7 +802,7 @@ impl Reader<'_> {
     fn primary(&mut self) -> Result<Val, String> {
         let t = self.toks.get(self.at).cloned().ok_or("unexpected end")?;
         self.at += 1;
-        let plain = |text: String, kind: Kind| Val { text, refers: false, field: false, plain: true, kind };
+        let plain = Val::plain;
         match t {
             Tok::Text(s) => Ok(plain(format!("'{s}'"), Kind::Text(s))),
             Tok::Number(s) => Ok(plain(s, Kind::Number)),
@@ -624,9 +836,16 @@ impl Reader<'_> {
             return self.seq(&format!("{w}("), &[")"]);
         }
         let mut column = w;
+        let mut of: Vec<usize> = match self.only {
+            Some(n) => vec![n],
+            None => (0..self.names.streams.len()).collect(),
+        };
         if self.sign(".") {
-            let known = self.names.alias.as_ref().unwrap_or(&self.names.table);
-            if *known != column {
+            of.retain(|n| {
+                let s = &self.names.streams[*n];
+                *s.alias.as_ref().unwrap_or(&s.table) == column
+            });
+            if of.is_empty() {
                 return Err(format!("another stream's {column}"));
             }
             column = match self.toks.get(self.at) {
@@ -635,22 +854,23 @@ impl Reader<'_> {
             };
             self.at += 1;
         }
-        if let Some((_, source)) = self.names.computed.iter().find(|(n, _)| *n == column) {
-            if self.depth > 190 {
-                return Err("computed by itself".into());
+        of.retain(|n| column == DB_KEY || self.names.streams[*n].columns.iter().any(|(c, _)| *c == column));
+        if of.len() > 1 {
+            return Err(format!("whose {column}"));
+        }
+        if let Some(n) = of.pop() {
+            if let Some((_, source)) = self.names.streams[n].computed.iter().find(|(c, _)| *c == column) {
+                if self.depth > 190 {
+                    return Err("computed by itself".into());
+                }
+                let mut r = self.names.reader(source)?;
+                (r.depth, r.only) = (self.depth + 20, Some(n));
+                let v = r.value()?;
+                r.end()?;
+                // (cast to the column's type, FieldNode::pass1)
+                return Ok(Val::of(format!("\u{1}{}\u{2}{column}", v.text), &[&v]));
             }
-            let mut r = self.names.reader(source)?;
-            r.depth = self.depth + 20;
-            let v = r.value()?;
-            r.end()?;
-            // (cast to the column's type, FieldNode::pass1)
-            return Ok(Val { text: format!("\u{1}{}\u{2}{column}", v.text), refers: v.refers, field: false, plain: false, kind: Kind::Other });
-        }
-        if column == DB_KEY {
-            return Ok(Val { text: column, refers: true, field: false, plain: false, kind: Kind::Other });
-        }
-        if self.names.columns.iter().any(|(n, _)| *n == column) {
-            return Ok(Val { text: column, refers: true, field: true, plain: false, kind: Kind::Other });
+            return Ok(Val::named(column.clone(), n, column != DB_KEY));
         }
         if quoted {
             return Err(format!("no column {column}"));
@@ -661,7 +881,7 @@ impl Reader<'_> {
     /// The inside of a function's parentheses or of a CASE, token by token
     /// where it is no value.
     fn seq(&mut self, head: &str, ends: &[&str]) -> Result<Val, String> {
-        let (mut text, mut refers) = (head.to_string(), false);
+        let (mut text, mut parts) = (head.to_string(), Vec::new());
         loop {
             match self.toks.get(self.at).cloned() {
                 None => return Err("no end".into()),
@@ -683,18 +903,22 @@ impl Reader<'_> {
                 }
                 _ => {
                     let v = self.value()?;
-                    refers |= v.refers;
                     text.push_str(&format!(" {} ", v.text));
+                    parts.push(v);
                 }
             }
         }
         text.push_str(ends[0]);
-        Ok(Val { text, refers, field: false, plain: false, kind: Kind::Other })
+        let mut v = Val::of(text, &parts.iter().collect::<Vec<_>>());
+        if matches!(head, "CASE" | "COALESCE(" | "DECODE(" | "IIF(" | "NVL(" | "NULLIF(") {
+            (v.nulls, v.unknown) = (0, true);
+        }
+        Ok(v)
     }
 }
 
 fn value_of(text: &str) -> Val {
-    Val { text: text.to_string(), refers: false, field: false, plain: matches!(text, "TRUE" | "FALSE"), kind: Kind::Other }
+    Val { plain: matches!(text, "TRUE" | "FALSE"), ..Val::of(text.to_string(), &[]) }
 }
 
 /// A value that stands for a boolean: `<value> = TRUE`.
@@ -726,7 +950,7 @@ fn negated(b: Bool) -> Bool {
 }
 
 /// Optimizer::decomposeBoolean.
-fn decompose(b: Bool) -> Vec<Bool> {
+pub(crate) fn decompose(b: Bool) -> Vec<Bool> {
     let ands = |v: Vec<Bool>| v.into_iter().rev().reduce(|r, l| Bool::And(Box::new(l), Box::new(r)));
     match b {
         Bool::And(l, r) => {
@@ -745,7 +969,7 @@ fn decompose(b: Bool) -> Vec<Bool> {
                 _ => None,
             };
             match head {
-                Some(h) => vec![Bool::Cmp(Op::Starting, l.clone(), Val { text: format!("'{h}'"), refers: false, field: false, plain: true, kind: Kind::Text(h) }), Bool::Cmp(op, l, r)],
+                Some(h) => vec![Bool::Cmp(Op::Starting, l.clone(), Val::plain(format!("'{h}'"), Kind::Text(h))), Bool::Cmp(op, l, r)],
                 None => vec![Bool::Cmp(op, l, r)],
             }
         }
@@ -771,7 +995,7 @@ fn same(a: &Bool, b: &Bool) -> bool {
 
 /// Optimizer::distributeEqualities: what holds for a column holds for those
 /// equal to it. The stacks are read from their tops, as the engine's.
-fn distribute(mut stack: Vec<Bool>) -> Vec<Bool> {
+pub(crate) fn distribute(mut stack: Vec<Bool>) -> Vec<Bool> {
     let limit = stack.len().max(256);
     if stack.len() > 1024 {
         return stack;
@@ -804,7 +1028,10 @@ fn distribute(mut stack: Vec<Bool>) -> Vec<Bool> {
     }
     let mut count = 0;
     let mut inject = |b: Bool, stack: &mut Vec<Bool>| {
-        if count < limit && !stack.iter().any(|s| same(s, &b)) {
+        // (only of comparisons of two columns are equal ones found: one with a
+        // literal is there as often as it is said, augmentStack)
+        let fields = matches!(&b, Bool::Cmp(_, l, r) if l.field && r.field);
+        if count < limit && !(fields && stack.iter().any(|s| same(s, &b))) {
             stack.push(b);
             count += 1;
         }
@@ -894,7 +1121,6 @@ pub fn selectivity(b: &Bool) -> f64 {
             Op::Starting => STARTING,
             _ => OTHER,
         },
-        Bool::Other(_) => OTHER,
     };
     if f == 0.0 { DEFAULT_SELECTIVITY } else { f.min(MAXIMUM_SELECTIVITY) }
 }
@@ -946,10 +1172,14 @@ struct Candidate {
     condition: bool,
     /// the scans, as the plan lists them
     inversion: Vec<String>,
+    /// ...and as they are put together
+    scans: Option<Scans>,
     scratch: Option<usize>,
     used: bool,
     unique: bool,
     matches: Vec<usize>,
+    /// how many other streams it looks its values up in
+    dependencies: u32,
 }
 
 impl Candidate {
@@ -963,10 +1193,12 @@ impl Candidate {
             boolean: None,
             condition: false,
             inversion: Vec::new(),
+            scans: None,
             scratch: None,
             used: false,
             unique: false,
             matches: Vec::new(),
+            dependencies: 0,
         }
     }
 }
@@ -984,10 +1216,74 @@ fn join(into: &mut Vec<usize>, from: &[usize]) {
 pub struct Read {
     pub navigation: Option<String>,
     pub inversion: Vec<String>,
+    /// how the index of the order is walked
+    pub walk: String,
+    pub scans: Option<Scans>,
+}
+
+/// The records several scans find.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Scans {
+    /// an index, and how it is read (`Unique Scan`)
+    Index(String, String),
+    /// the record's own key
+    Key,
+    And(Box<Scans>, Box<Scans>),
+    Or(Box<Scans>, Box<Scans>),
+}
+
+impl Scans {
+    fn and(one: Option<Scans>, two: Option<Scans>) -> Option<Scans> {
+        match (one, two) {
+            (Some(a), Some(b)) => Some(Scans::And(Box::new(a), Box::new(b))),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// RecordSource::printInversion: the lines of the explained plan, each
+    /// with its depth under the table's.
+    pub fn explained(&self, name: &dyn Fn(&str) -> String, depth: usize, out: &mut Vec<(usize, String)>) {
+        match self {
+            Scans::Key => out.push((depth, "DBKEY".to_string())),
+            Scans::Index(n, how) => {
+                out.push((depth, "Bitmap".to_string()));
+                out.push((depth + 1, format!("Index {} {how}", name(n))));
+            }
+            Scans::And(a, b) | Scans::Or(a, b) => {
+                out.push((depth, if matches!(self, Scans::And(..)) { "Bitmap And" } else { "Bitmap Or" }.to_string()));
+                a.explained(name, depth + 1, out);
+                b.explained(name, depth + 1, out);
+            }
+        }
+    }
+}
+
+/// The InversionCandidate a stream ends with.
+#[derive(Clone, Debug)]
+pub struct Found {
+    pub read: Read,
+    /// the streams its indexes are looked up by
+    pub depends: u32,
+    pub unique: bool,
+    pub condition: bool,
+    pub indexes: usize,
+    pub selectivity: f64,
+    pub match_selectivity: f64,
+    /// of the booleans no index answers
+    pub filter_selectivity: f64,
+    /// of the index walked for the order
+    pub navigation_selectivity: f64,
+    pub cost: f64,
+    pub matched: Vec<Bool>,
+    /// where those are among the conjuncts
+    pub places: Vec<usize>,
 }
 
 pub struct Retrieval<'a> {
     pub names: &'a Names,
+    /// the one read, and those whose records are there, itself too
+    pub stream: usize,
+    pub active: u32,
     pub indexes: &'a [Index],
     pub cardinality: f64,
     pub page_size: usize,
@@ -1000,9 +1296,27 @@ pub struct Retrieval<'a> {
 }
 
 impl Retrieval<'_> {
+    /// Is it a value while the stream is read?
+    fn given(&self, v: &Val) -> bool {
+        self.reachable(v.streams)
+    }
+
+    fn reachable(&self, streams: u32) -> bool {
+        streams & (1 << self.stream) == 0 && streams & !self.active == 0
+    }
+
+    /// The other streams these booleans name.
+    fn depends(&self, matches: &[usize], all: &Seen) -> u32 {
+        matches.iter().fold(0, |m, n| m | streams(&all[*n].1)) & self.active & !(1 << self.stream)
+    }
+
     pub fn read(&self) -> Read {
-        // every boolean there is, a number each: equal ones are one
-        let mut all: Vec<Bool> = Vec::new();
+        self.find().read
+    }
+
+    /// getInversion.
+    pub fn find(&self) -> Found {
+        let mut all: Seen = Vec::new();
         let mut scratches: Vec<Scratch> = Vec::new();
         for (n, i) in self.indexes.iter().enumerate() {
             let (mut fraction, mut matches) = (1.0, Vec::new());
@@ -1029,7 +1343,7 @@ impl Retrieval<'_> {
         for c in self.conjuncts.iter().filter(|c| !matches!(c, Bool::Or(..))) {
             inversions.extend(self.match_on_indexes(&mut scratches, c, 1, &mut all));
         }
-        self.candidates(&mut inversions, &mut scratches, 1);
+        self.candidates(&mut inversions, &mut scratches, 1, &all);
         for c in self.conjuncts.iter().filter(|c| matches!(c, Bool::Or(..))) {
             if let Some(mut i) = self.match_on_indexes(&mut scratches, c, 1, &mut all) {
                 i.boolean = Some(number(&mut all, c));
@@ -1047,30 +1361,103 @@ impl Retrieval<'_> {
         }
         inv.selectivity = inv.selectivity.min(MAXIMUM_SELECTIVITY);
         let match_selectivity = inv.selectivity;
-        let filters: Vec<f64> = self.conjuncts.iter().filter(|c| !inv.matches.contains(&number(&mut all, c))).map(selectivity).collect();
-        inv.selectivity *= crate::estimate_selectivity_raw(&filters, self.cardinality, inv.matches.len());
+        let own = 1u32 << self.stream;
+        let filter = |c: &&Bool| {
+            let of = streams(c);
+            // (one that names no stream was asked before)
+            of != 0 && of & !self.active == 0 && if inv.matches.is_empty() { of & !own == 0 } else { of & own != 0 }
+        };
+        let filters: Vec<Bool> = self.conjuncts.iter().filter(filter).filter(|c| !inv.matches.contains(&number(&mut all, c))).cloned().collect();
+        let filters: Vec<f64> = filters.iter().map(selectivity).collect();
+        let filter_selectivity = crate::estimate_selectivity_raw(&filters, self.cardinality, inv.matches.len());
+        inv.selectivity *= filter_selectivity;
+        let mut walk = 0.0;
         if let Some(nav) = navigation.as_mut() {
-            if !self.navigated(&inv, match_selectivity, nav, &scratches) {
+            if self.navigated(&inv, match_selectivity, nav, &scratches) {
+                walk = nav.cost;
+            } else {
                 if !nav.matches.is_empty() {
-                    let scan = self.scan_of(nav, &scratches);
+                    let (scan, tree) = self.scan_of(nav, &scratches);
                     inv.inversion.extend(scan);
+                    inv.scans = Scans::and(inv.scans.take(), tree);
                 }
                 navigation = None;
             }
         }
-        Read { navigation: navigation.and_then(|n| n.scratch).map(|s| self.indexes[scratches[s].index].name.clone()), inversion: inv.inversion }
+        let cost = match inv.unique {
+            true => DEFAULT_INDEX_COST * inv.indexes as f64 + 1.0,
+            false => inv.cost + walk + self.cardinality * inv.selectivity,
+        };
+        let places = inv.matches.iter().filter_map(|n| self.conjuncts.iter().position(|c| place(c) == all[*n].0)).collect();
+        let matched: Vec<Bool> = inv.matches.iter().map(|n| all[*n].1.clone()).collect();
+        Found {
+            depends: self.depends(&inv.matches, &all),
+            unique: inv.unique,
+            condition: inv.condition,
+            indexes: inv.indexes,
+            selectivity: inv.selectivity,
+            match_selectivity,
+            filter_selectivity,
+            navigation_selectivity: navigation.as_ref().map_or(MAXIMUM_SELECTIVITY, |n| n.selectivity),
+            cost,
+            matched,
+            places,
+            read: {
+                let walked = navigation.and_then(|n| n.scratch).map(|s| &scratches[s]);
+                Read {
+                    walk: walked.map_or_else(String::new, |s| self.way_of(s)),
+                    navigation: walked.map(|s| self.indexes[s.index].name.clone()),
+                    inversion: inv.inversion,
+                    scans: inv.scans,
+                }
+            },
+        }
     }
 
-    fn scan_of(&self, c: &Candidate, scratches: &[Scratch]) -> Vec<String> {
+    fn scan_of(&self, c: &Candidate, scratches: &[Scratch]) -> (Vec<String>, Option<Scans>) {
         match c.scratch {
-            Some(s) if c.inversion.is_empty() => vec![self.indexes[scratches[s].index].name.clone()],
-            _ => c.inversion.clone(),
+            Some(s) if c.inversion.is_empty() => {
+                let name = self.indexes[scratches[s].index].name.clone();
+                (vec![name.clone()], Some(Scans::Index(name, self.way_of(&scratches[s]))))
+            }
+            _ => (c.inversion.clone(), c.scans.clone()),
         }
+    }
+
+    /// makeIndexScanNode, as the explained plan says it.
+    fn way_of(&self, s: &Scratch) -> String {
+        let i = &self.indexes[s.index];
+        let all = s.segments.len();
+        // (a descending index has its keys the other way round)
+        let (lower, upper) = if i.descending { (s.upper, s.lower) } else { (s.lower, s.upper) };
+        let most = lower.max(upper);
+        if most == 0 {
+            return "Full Scan".to_string();
+        }
+        let used = &s.segments[..most];
+        let equal = lower == upper && !used.iter().any(|g| matches!(g.scan, Scan::Between | Scan::Less | Scan::Greater));
+        let once = |g: &Segment| match g.scan {
+            Scan::Equal => i.unique,
+            Scan::Equivalent | Scan::Missing => i.primary,
+            _ => false,
+        };
+        if equal && lower == all && used.iter().any(once) {
+            return "Unique Scan".to_string();
+        }
+        let kind = if used.iter().any(|g| matches!(g.scan, Scan::List(_))) { "List" } else { "Range" };
+        let bounds = match (lower, upper) {
+            _ if equal && most < all => format!("partial match: {most}/{all}"),
+            _ if equal => "full match".to_string(),
+            (0, u) => format!("upper bound: {u}/{all}"),
+            (l, 0) => format!("lower bound: {l}/{all}"),
+            (l, u) => format!("lower bound: {l}/{all}, upper bound: {u}/{all}"),
+        };
+        format!("{kind} Scan ({bounds})")
     }
 
     /// checkIndexCondition: the fraction of the rows the index has, and the
     /// conjuncts that say a row is one of them.
-    fn condition_holds(&self, cond: &[Bool], all: &mut Vec<Bool>) -> Option<(f64, Vec<usize>)> {
+    fn condition_holds(&self, cond: &[Bool], all: &mut Seen) -> Option<(f64, Vec<usize>)> {
         fn subset(b: &Bool, sub: &Bool) -> bool {
             if same(b, sub) {
                 return true;
@@ -1099,7 +1486,7 @@ impl Retrieval<'_> {
         (matches.len() >= cond.len()).then_some((fraction, matches))
     }
 
-    fn match_on_indexes(&self, scratches: &mut [Scratch], b: &Bool, scope: u32, all: &mut Vec<Bool>) -> Option<Candidate> {
+    fn match_on_indexes(&self, scratches: &mut [Scratch], b: &Bool, scope: u32, all: &mut Seen) -> Option<Candidate> {
         match b {
             Bool::Or(l, r) => {
                 let scope = scope + 1;
@@ -1107,7 +1494,7 @@ impl Retrieval<'_> {
                     let mut own = scratches.to_vec();
                     let mut inversions: Vec<Candidate> = self.match_on_indexes(&mut own, b, scope, all).into_iter().collect();
                     if !matches!(b, Bool::Or(..)) {
-                        self.candidates(&mut inversions, &mut own, scope);
+                        self.candidates(&mut inversions, &mut own, scope, all);
                     }
                     self.make_inversion(&mut inversions, None, &own)
                 };
@@ -1117,11 +1504,13 @@ impl Retrieval<'_> {
                     let (one, two) = (one?, two?);
                     let mut c = Candidate::new();
                     c.inversion = one.inversion.into_iter().chain(two.inversion).collect();
+                    c.scans = one.scans.zip(two.scans).map(|(a, b)| Scans::Or(Box::new(a), Box::new(b)));
                     c.selectivity = one.selectivity + two.selectivity - one.selectivity * two.selectivity;
                     c.cost = one.cost + two.cost;
                     c.indexes = one.indexes + two.indexes;
                     c.unmatched = 0;
                     c.matched = one.matched.min(two.matched);
+                    c.dependencies = one.dependencies + two.dependencies;
                     c.condition = one.condition || two.condition;
                     c.matches = one.matches.into_iter().filter(|m| two.matches.contains(m)).collect();
                     return Some(c);
@@ -1129,7 +1518,7 @@ impl Retrieval<'_> {
                 // one side alone, where the other can be asked before any row
                 // is read
                 for (c, other) in [(one, r), (two, l)] {
-                    if let (Some(mut c), false) = (c, refers(other)) {
+                    if let (Some(mut c), true) = (c, self.reachable(streams(other))) {
                         c.condition = true;
                         return Some(c);
                     }
@@ -1156,11 +1545,11 @@ impl Retrieval<'_> {
 
     /// matchDbKey: a record by its key is read as by a unique index.
     fn match_dbkey(&self, b: &Bool, n: usize) -> Option<Candidate> {
-        let is = |v: &Val| v.text == DB_KEY;
+        let is = |v: &Val| v.streams == 1 << self.stream && v.local(self.stream) == DB_KEY;
         let equal = match b {
-            Bool::Cmp(op @ (Op::Eq | Op::Equiv), l, r) if is(l) && !r.refers || is(r) && !l.refers => *op == Op::Eq || *op == Op::Equiv,
-            Bool::Cmp(Op::Gt | Op::Ge | Op::Lt | Op::Le, l, r) if is(l) && !r.refers || is(r) && !l.refers => false,
-            Bool::List(l, v) if is(l) && v.iter().all(|v| !v.refers) => true,
+            Bool::Cmp(op @ (Op::Eq | Op::Equiv), l, r) if is(l) && self.given(r) || is(r) && self.given(l) => *op == Op::Eq || *op == Op::Equiv,
+            Bool::Cmp(Op::Gt | Op::Ge | Op::Lt | Op::Le, l, r) if is(l) && self.given(r) || is(r) && self.given(l) => false,
+            Bool::List(l, v) if is(l) && v.iter().all(|v| self.given(v)) => true,
             _ => return None,
         };
         let mut c = Candidate::new();
@@ -1168,6 +1557,7 @@ impl Retrieval<'_> {
         c.matched = 1;
         c.boolean = Some(n);
         c.matches.push(n);
+        c.dependencies = (streams(b) & self.active & !(1 << self.stream)).count_ones();
         if !equal {
             // (a range of the pages, no index)
             c.selectivity = GREATER;
@@ -1180,15 +1570,20 @@ impl Retrieval<'_> {
             _ => one,
         };
         c.inversion = vec![String::new()];
+        c.scans = Some(Scans::Key);
         Some(c)
     }
 
     /// Is this the index's expression, or the column of its segment?
     fn is_key(&self, i: &Index, v: &Val) -> bool {
+        if v.streams != 1 << self.stream {
+            return false;
+        }
+        let text = v.local(self.stream);
         match &i.expression {
             // (the cast a computed column has over its source is looked through)
-            Some(e) => *e == v.text || v.text.strip_prefix('\u{1}').and_then(|t| t.rsplit_once('\u{2}')).is_some_and(|(t, _)| t == e),
-            None => v.field && i.columns.contains(&v.text),
+            Some(e) => *e == text || text.strip_prefix('\u{1}').and_then(|t| t.rsplit_once('\u{2}')).is_some_and(|(t, _)| t == e),
+            None => v.field && i.columns.iter().any(|c| *c == text),
         }
     }
 
@@ -1199,8 +1594,8 @@ impl Retrieval<'_> {
         }
         let (key, scan) = match b {
             Bool::Cmp(op, l, r) => {
-                let forward = self.is_key(i, l) && !r.refers;
-                if !forward && (*op == Op::Starting || !self.is_key(i, r) || l.refers) {
+                let forward = self.is_key(i, l) && self.given(r);
+                if !forward && (*op == Op::Starting || !self.is_key(i, r) || !self.given(l)) {
                     return;
                 }
                 let (key, value) = if forward { (l, r) } else { (r, l) };
@@ -1215,7 +1610,7 @@ impl Retrieval<'_> {
                     Op::Gt | Op::Ge => Scan::Less,
                     Op::Lt | Op::Le => Scan::Greater,
                     // NOT of a boolean is an equality with the other
-                    Op::Ne if self.names.dtype(&key.text) == format::dtype::BOOLEAN => Scan::Equal,
+                    Op::Ne if self.names.dtype(self.stream, &key.local(self.stream)) == format::dtype::BOOLEAN => Scan::Equal,
                     Op::Starting if value.kind != Kind::Text(String::new()) => Scan::Starting,
                     _ => return,
                 };
@@ -1225,7 +1620,7 @@ impl Retrieval<'_> {
             Bool::Missing(l) if self.is_key(i, l) => (l, Scan::Missing),
             _ => return,
         };
-        let at = if i.expression.is_some() { 0 } else { i.columns.iter().position(|c| *c == key.text).unwrap_or(0) };
+        let at = if i.expression.is_some() { 0 } else { i.columns.iter().position(|c| *c == key.local(self.stream)).unwrap_or(0) };
         if scan == Scan::Starting && !i.text.get(at).is_some_and(|t| t.0) {
             return;
         }
@@ -1255,12 +1650,12 @@ impl Retrieval<'_> {
         if !key.field {
             return true;
         }
-        let text = matches!(self.names.dtype(&key.text), dtype::TEXT | dtype::VARYING);
+        let text = matches!(self.names.dtype(self.stream, &key.local(self.stream)), dtype::TEXT | dtype::VARYING);
         !(text && value.kind == Kind::Number)
     }
 
     /// getInversionCandidates.
-    fn candidates(&self, inversions: &mut Vec<Candidate>, scratches: &mut [Scratch], scope: u32) {
+    fn candidates(&self, inversions: &mut Vec<Candidate>, scratches: &mut [Scratch], scope: u32, all: &Seen) {
         let least = (MAXIMUM_SELECTIVITY / self.cardinality).min(DEFAULT_SELECTIVITY);
         for (n, s) in scratches.iter_mut().enumerate() {
             let i = &self.indexes[s.index];
@@ -1274,6 +1669,7 @@ impl Retrieval<'_> {
                     c.scratch = Some(n);
                     c.unmatched = s.segments.len();
                     c.matches = s.matches.clone();
+                    c.dependencies = self.depends(&c.matches, all).count_ones();
                     inversions.push(c);
                 }
                 continue;
@@ -1357,6 +1753,7 @@ impl Retrieval<'_> {
             c.indexes = 1;
             c.scratch = Some(n);
             c.matches = matches;
+            c.dependencies = self.depends(&c.matches, all).count_ones();
             inversions.push(c);
         }
     }
@@ -1365,6 +1762,10 @@ impl Retrieval<'_> {
     fn better(&self, a: &Candidate, b: &Candidate, navigation: bool) -> bool {
         if a.unique != b.unique {
             return a.unique;
+        }
+        // (an index for a relationship before those that filter)
+        if a.dependencies != b.dependencies {
+            return a.dependencies > b.dependencies;
         }
         let cost = |c: &Candidate| c.cost + c.selectivity * self.cardinality;
         let (ca, cb) = (cost(a), cost(b));
@@ -1415,6 +1816,16 @@ impl Retrieval<'_> {
             for k in 0..inversions.len() {
                 if inversions[k].used {
                     continue;
+                }
+                // one record of another stream's value: no more to look for
+                if inversions[k].unique && inversions[k].dependencies > 0 && !inversions[k].condition {
+                    let c = &inversions[k];
+                    let (inversion, scans) = self.scan_of(c, scratches);
+                    let mut only = Candidate { inversion, scans, unmatched: 0, boolean: None, scratch: None, used: false, matches: Vec::new(), ..c.clone() };
+                    let mut add = c.matches.clone();
+                    join(&mut add, c.boolean.as_slice());
+                    join(&mut only.matches, &add);
+                    return Some(only);
                 }
                 let inv = &inversions[k];
                 let of_walk = |m: &usize| navigation.is_some_and(|n| n.matches.contains(m));
@@ -1472,21 +1883,23 @@ impl Retrieval<'_> {
             used += 1;
             (previous, total_cost, total_sel) = (whole, new_cost, new_sel);
             let c = &inversions[b];
-            let scan = self.scan_of(c, scratches);
+            let (scan, tree) = self.scan_of(c, scratches);
             let mut add: Vec<usize> = c.matches.clone();
             join(&mut add, c.boolean.as_slice());
             match &mut out {
                 None => {
-                    let mut first = Candidate { inversion: scan, unmatched: 0, boolean: None, scratch: None, used: false, matches: Vec::new(), ..c.clone() };
+                    let mut first = Candidate { inversion: scan, scans: tree, unmatched: 0, boolean: None, scratch: None, used: false, matches: Vec::new(), ..c.clone() };
                     join(&mut first.matches, &add);
                     out = Some(first);
                 }
                 Some(o) if !c.condition => {
                     o.inversion.extend(scan);
+                    o.scans = Scans::and(o.scans.take(), tree);
                     o.unique |= c.unique;
                     o.selectivity = total_sel;
                     o.cost += c.cost;
                     o.indexes += c.indexes;
+                    o.dependencies += c.dependencies;
                     o.matched = o.matched.max(c.matched);
                     join(&mut o.matches, &add);
                 }
@@ -1530,13 +1943,14 @@ impl Retrieval<'_> {
                         if !self.is_key(i, node) {
                             return false;
                         }
-                    } else if !node.field {
+                    } else if !node.field || node.streams != 1 << self.stream {
                         return false;
                     } else {
-                        while at < i.columns.len() && i.columns[at] != node.text && at < equal {
+                        let column = node.local(self.stream);
+                        while at < i.columns.len() && i.columns[at] != column && at < equal {
                             at += 1;
                         }
-                        if i.columns.get(at) != Some(&node.text) {
+                        if i.columns.get(at).is_none_or(|c| *c != column) {
                             return false;
                         }
                     }
@@ -1588,35 +2002,77 @@ impl Retrieval<'_> {
             let pages = nav.scratch.map_or(MINIMUM_CARDINALITY, |s| scratches[s].cardinality);
             walk += pages * (MAXIMUM_SELECTIVITY / c.selectivity / card) * nav.selectivity;
         }
+        if sort >= walk {
+            nav.cost = walk;
+        }
         sort >= walk
     }
 }
 
-fn number(all: &mut Vec<Bool>, b: &Bool) -> usize {
-    all.iter().position(|x| same(x, b)).unwrap_or_else(|| {
-        all.push(b.clone());
+/// Every boolean met, a number each: by its place in memory, for the engine
+/// counts one that is written twice as two.
+type Seen = Vec<(usize, Bool)>;
+
+fn place(b: &Bool) -> usize {
+    std::ptr::from_ref(b) as usize
+}
+
+fn number(all: &mut Seen, b: &Bool) -> usize {
+    all.iter().position(|x| x.0 == place(b)).unwrap_or_else(|| {
+        all.push((place(b), b.clone()));
         all.len() - 1
     })
 }
 
-fn refers(b: &Bool) -> bool {
+/// The streams a boolean names.
+pub fn streams(b: &Bool) -> u32 {
+    fold(b, &|v| v.streams)
+}
+
+fn fold(b: &Bool, of: &dyn Fn(&Val) -> u32) -> u32 {
     match b {
-        Bool::And(l, r) | Bool::Or(l, r) => refers(l) || refers(r),
-        Bool::Not(b) => refers(b),
-        Bool::Cmp(_, l, r) => l.refers || r.refers,
-        Bool::Between(a, b, c) => a.refers || b.refers || c.refers,
-        Bool::List(l, v) => l.refers || v.iter().any(|v| v.refers),
-        Bool::Missing(v) => v.refers,
-        Bool::Other(_) => true,
+        Bool::And(l, r) | Bool::Or(l, r) => fold(l, of) | fold(r, of),
+        Bool::Not(b) => fold(b, of),
+        Bool::Cmp(_, l, r) => of(l) | of(r),
+        Bool::Between(a, b, c) => of(a) | of(b) | of(c),
+        Bool::List(l, v) => v.iter().fold(of(l), |m, v| m | of(v)),
+        Bool::Missing(v) => of(v),
+    }
+}
+
+/// The streams whose rows of NULLs it does not take (ignoreNulls).
+pub fn ignores_nulls(b: &Bool) -> u32 {
+    match b {
+        Bool::Or(l, r) => ignores_nulls(l) & ignores_nulls(r),
+        Bool::And(l, r) => ignores_nulls(l) | ignores_nulls(r),
+        Bool::Not(b) => ignores_nulls(b),
+        Bool::Cmp(Op::Equiv, ..) | Bool::Missing(_) => 0,
+        Bool::List(l, v) => l.nulls | v.iter().fold(u32::MAX, |m, v| m & v.nulls),
+        b => fold(b, &|v| v.nulls),
+    }
+}
+
+/// May it be known although a value in it is NULL (possiblyUnknown)?
+pub fn possibly_unknown(b: &Bool) -> bool {
+    match b {
+        Bool::And(l, r) | Bool::Or(l, r) => possibly_unknown(l) || possibly_unknown(r),
+        Bool::Not(b) => possibly_unknown(b),
+        Bool::Cmp(Op::Equiv, ..) | Bool::Missing(_) => true,
+        b => fold(b, &|v| v.unknown as u32) != 0,
     }
 }
 
 /// What a select from one table reads: its WHERE, its ORDER BY (or the keys of
 /// its GROUP BY), as texts. `only`: the indexes there may be.
 #[allow(clippy::too_many_arguments)]
-pub fn read_of(file: &Image, page_size: usize, table: &str, alias: Option<&str>, wher: Option<&str>, order: Option<&[&str]>, grouped: bool, first_rows: bool, only: Option<&[String]>) -> Result<Read, String> {
+pub fn read_of(file: &Image, page_size: usize, table: &str, alias: Option<&str>, wher: Option<&str>, order: Option<&[&str]>, grouped: bool, aggregated: bool, first_rows: bool, only: Option<&[String]>) -> Result<Read, String> {
     let names = Names::new(file, page_size, table, alias)?;
-    let conjuncts = wher.map(|w| names.conjuncts(w)).transpose()?.unwrap_or_default();
+    let mut conjuncts = wher.map(|w| names.conjuncts(w)).transpose()?.unwrap_or_default();
+    // (an aggregate's RseNode is one in another: Optimizer::compile goes over
+    // them again)
+    if aggregated {
+        conjuncts = distribute(conjuncts);
+    }
     let sort = order.unwrap_or_default().iter().map(|k| names.key(k)).collect::<Result<Vec<_>, _>>()?;
     let mut indexes = indexes(file, page_size, table)?;
     // (the indexes a PLAN of the statement names)
@@ -1625,5 +2081,21 @@ pub fn read_of(file: &Image, page_size: usize, table: &str, alias: Option<&str>,
     }
     let sort = if only.is_some() { Vec::new() } else { sort };
     let cardinality = crate::cardinality(file, page_size, table)?;
-    Ok(Retrieval { names: &names, indexes: &indexes, cardinality, page_size, conjuncts: &conjuncts, sort: &sort, sort_unique: grouped, first_rows }.read())
+    Ok(Retrieval { names: &names, stream: 0, active: 1, indexes: &indexes, cardinality, page_size, conjuncts: &conjuncts, sort: &sort, sort_unique: grouped, first_rows }.read())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scans_are_explained_by_their_depth() {
+        let index = |n: &str| Scans::Index(n.to_string(), "Unique Scan".to_string());
+        let tree = Scans::and(Some(Scans::Or(Box::new(index("A")), Box::new(Scans::Key))), Some(index("B")));
+        let mut lines = Vec::new();
+        tree.expect("two scans").explained(&|n| n.to_string(), 1, &mut lines);
+        let said: Vec<String> = lines.iter().map(|(d, l)| format!("{d} {l}")).collect();
+        assert_eq!(said, ["1 Bitmap And", "2 Bitmap Or", "3 Bitmap", "4 Index A Unique Scan", "3 DBKEY", "2 Bitmap", "3 Index B Unique Scan"]);
+        assert_eq!(Scans::and(None, None), None);
+    }
 }

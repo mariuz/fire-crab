@@ -392,6 +392,7 @@ enum PredKind {
 /// ends - the FROM's end or the next JOIN - comes off.
 mod outer;
 pub mod retrieval;
+pub mod rivers;
 pub use outer::convert_outer_joins;
 
 fn unwrap_on_parens(from: &str) -> String {

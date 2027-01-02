@@ -975,7 +975,7 @@ pub(super) struct TableRead {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn one_read(db: &Database, it: &FromItem, wher: Option<&str>, keys: &[String], grouped: bool, first: bool, sorts: bool, only: Option<&[String]>) -> Option<TableRead> {
+fn one_read(db: &Database, it: &FromItem, wher: Option<&str>, keys: &[String], grouped: bool, aggregated: bool, first: bool, sorts: bool, only: Option<&[String]>) -> Option<TableRead> {
     let name = canon_ident(&it.name)?;
     if is_view(db, &name) {
         return None;
@@ -988,7 +988,7 @@ fn one_read(db: &Database, it: &FromItem, wher: Option<&str>, keys: &[String], g
     };
     let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
     let image = db.bytes();
-    let read = fire_crab_opt::retrieval::read_of(&image, db.page_size, &name, alias.as_deref(), wher, Some(&keys), grouped, first, only).ok()?;
+    let read = fire_crab_opt::retrieval::read_of(&image, db.page_size, &name, alias.as_deref(), wher, Some(&keys), grouped, aggregated, first, only).ok()?;
     let shown = match &alias {
         Some(a) => format!("\"{a}\""),
         None => format!("\"{schema}\".\"{name}\""),
@@ -1000,18 +1000,77 @@ fn one_read(db: &Database, it: &FromItem, wher: Option<&str>, keys: &[String], g
 /// The line of a statement that reads one table ([one_table_read]).
 pub(super) fn one_table_line(db: &Option<Database>, sql: &str) -> Option<String> {
     let t = one_table_read(db, sql)?;
+    let out = read_text(&t.shown, t.schema, &t.read);
+    Some(format!("PLAN {}({out})", if t.sorted { "SORT " } else { "" }))
+}
+
+/// The explained plan of a statement over one table whose rows are not
+/// sorted: `old`, the one written for another choice of indexes, with this
+/// table's part as the optimizer has it; or the whole, where there is none
+/// and the statement only filters.
+pub(super) fn one_table_explained(db: &Option<Database>, sql: &str, old: &str) -> Option<String> {
+    let d = db.as_ref()?;
+    let a = asked(sql)?;
+    let t = one_table_read_of(d, sql)?;
+    if t.sorted || a.wher.as_ref().is_some_and(|w| w.to_ascii_uppercase().contains("DB_KEY")) {
+        return None;
+    }
+    let (head, name) = match old.find("-> Table ") {
+        Some(k) => {
+            let line = old[k + 9..].lines().next()?;
+            (old[..k].to_string(), line.strip_suffix(" Full Scan").or_else(|| line.strip_suffix(" Access By ID"))?.to_string())
+        }
+        None => {
+            let up = sql.trim_start().to_ascii_uppercase();
+            let limits = ["FIRST", "SKIP", "ROWS", "OFFSET", "FETCH", "DISTINCT", "FOR", "WITH"].iter().any(|w| find_word(&mask_literals(&up), w, 0).is_some());
+            if !old.is_empty() || !up.starts_with("SELECT") || limits || a.aggregated || a.grouped || a.first {
+                return None;
+            }
+            let items = from_items(&a.table)?;
+            let table = format!("\"{}\".\"{}\"", t.schema, canon_ident(&items.first()?.name)?);
+            let name = if t.shown == table { table } else { format!("{table} as {}", t.shown) };
+            (format!("\nSelect Expression{}", if a.wher.is_some() { "\n    -> Filter\n        " } else { "\n    " }), name)
+        }
+    };
+    if head.contains("-> Sort") || head.contains("-> Unique Sort") {
+        return None;
+    }
+    let depth = head.rsplit('\n').next()?.len() / 4;
+    let index = |n: &str| format!("\"{}\".\"{n}\"", t.schema);
+    let mut lines = Vec::new();
+    let table = match (&t.read.navigation, &t.read.scans) {
+        (None, None) => "Full Scan",
+        (walk, scans) => {
+            if let Some(n) = walk {
+                lines.push((1, format!("Index {} {}", index(n), t.read.walk)));
+            }
+            if let Some(s) = scans {
+                s.explained(&index, 1 + walk.is_some() as usize, &mut lines);
+            }
+            "Access By ID"
+        }
+    };
+    let mut out = format!("{head}-> Table {name} {table}");
+    for (more, line) in lines {
+        out.push_str(&format!("\n{}-> {line}", "    ".repeat(depth + more)));
+    }
+    Some(out)
+}
+
+/// How a stream is read, behind its name.
+fn read_text(shown: &str, schema: &str, read: &fire_crab_opt::retrieval::Read) -> String {
     // (a read by the record's key has no name)
-    let index = |n: &String| if n.is_empty() { String::new() } else { format!("\"{}\".\"{n}\"", t.schema) };
-    let mut out = t.shown.clone();
-    if let Some(n) = &t.read.navigation {
+    let index = |n: &String| if n.is_empty() { String::new() } else { format!("\"{}\".\"{n}\"", schema) };
+    let mut out = shown.to_string();
+    if let Some(n) = &read.navigation {
         out.push_str(&format!(" ORDER {}", index(n)));
     }
-    if !t.read.inversion.is_empty() {
-        out.push_str(&format!(" INDEX ({})", t.read.inversion.iter().map(index).collect::<Vec<_>>().join(", ")));
-    } else if t.read.navigation.is_none() {
+    if !read.inversion.is_empty() {
+        out.push_str(&format!(" INDEX ({})", read.inversion.iter().map(index).collect::<Vec<_>>().join(", ")));
+    } else if read.navigation.is_none() {
         out.push_str(" NATURAL");
     }
-    Some(format!("PLAN {}({out})", if t.sorted { "SORT " } else { "" }))
+    out
 }
 
 /// An item behind the `FIRST n SKIP m` of its select.
@@ -1033,14 +1092,87 @@ pub(super) fn one_table_read(db: &Option<Database>, sql: &str) -> Option<TableRe
     one_table_read_of(db.as_ref()?, sql)
 }
 
+/// A statement over tables, as its clauses ask for it.
+struct Asked {
+    table: String,
+    wher: Option<String>,
+    keys: Vec<String>,
+    /// the keys are of a GROUP BY
+    grouped: bool,
+    /// its rows are aggregated
+    aggregated: bool,
+    /// the first rows are wanted soon
+    first: bool,
+    /// its rows are sorted where no index has them in order
+    sorts: bool,
+    /// the indexes its own PLAN names
+    given: Option<Vec<String>>,
+}
+
 pub(super) fn one_table_read_of(dbr: &Database, sql: &str) -> Option<TableRead> {
+    let a = asked(sql)?;
+    let items = from_items(&a.table)?;
+    let [it] = items.as_slice() else { return None };
+    if find_word(&a.table.to_ascii_uppercase(), "JOIN", 0).is_some() {
+        return None;
+    }
+    one_read(dbr, it, a.wher.as_deref(), &a.keys, a.grouped, a.aggregated, a.first, a.sorts, a.given.as_deref())
+}
+
+/// The line of a statement over a join of tables ([fire_crab_opt::rivers]).
+pub(super) fn join_line(db: &Option<Database>, sql: &str) -> Option<String> {
+    use fire_crab_opt::rivers;
+    let d = db.as_ref()?;
+    let a = asked(sql)?;
+    if a.given.is_some() {
+        return None;
+    }
+    let image = d.bytes();
+    let found = fire_crab_opt::retrieval::Names::from_tables(&a.table).ok()?;
+    if found.len() < 2 {
+        return None;
+    }
+    let mut names = Vec::new();
+    for (table, alias) in &found {
+        if is_view(d, table) {
+            return None;
+        }
+        let schema = if d.relation_meta(table)?.id < 128 { "SYSTEM" } else { "PUBLIC" };
+        names.push((alias.as_ref().map_or_else(|| format!("\"{schema}\".\"{table}\""), |a| format!("\"{a}\"")), schema));
+    }
+    let tables = rivers::tables_of(&image, d.page_size, &a.table).ok()?;
+    let keys: Vec<&str> = a.keys.iter().map(String::as_str).collect();
+    let plan = rivers::plan_of(&tables, &a.table, a.wher.as_deref(), &keys, a.grouped, !a.sorts && !a.keys.is_empty(), a.aggregated, a.first).ok()?;
+    fn said(p: &rivers::Plan, names: &[(String, &str)]) -> String {
+        let list = |w: &str, l: &[rivers::Plan]| format!("{w} ({})", l.iter().map(|p| said(p, names)).collect::<Vec<_>>().join(", "));
+        match p {
+            rivers::Plan::Stream(n, read) => read_text(&names[*n].0, names[*n].1, read),
+            rivers::Plan::Join(l) => list("JOIN", l),
+            rivers::Plan::Hash(l) => list("HASH", l),
+            rivers::Plan::Sort(p) => format!("SORT ({})", said(p, names)),
+            rivers::Plan::Merge(l) => format!("MERGE ({})", l.iter().map(|p| format!("SORT ({})", said(p, names))).collect::<Vec<_>>().join(", ")),
+        }
+    }
+    Some(format!("PLAN {}", said(&plan, &names)))
+}
+
+/// Does a select list (in capitals, its texts masked) aggregate its rows?
+fn has_aggregate(list: &str) -> bool {
+    const NAMES: [&str; 22] = [
+        "COUNT", "SUM", "AVG", "MIN", "MAX", "LIST", "LISTAGG", "STDDEV_POP", "STDDEV_SAMP", "VAR_POP", "VAR_SAMP", "COVAR_POP", "COVAR_SAMP", "CORR", "REGR_AVGX", "REGR_AVGY", "REGR_COUNT", "REGR_SLOPE", "REGR_R2",
+        "ANY_VALUE", "BIN_AND_AGG", "PERCENTILE_CONT",
+    ];
+    NAMES.iter().any(|n| find_word(list, n, 0).is_some_and(|k| list[k + n.len()..].trim_start().starts_with('(')))
+}
+
+fn asked(sql: &str) -> Option<Asked> {
     let text = sql.trim().trim_end_matches(';').trim();
     let up = mask_literals(&text.to_ascii_uppercase());
     if up.len() != text.len() || up.match_indices("SELECT").filter(|(k, _)| find_word(&up, "SELECT", *k) == Some(*k)).count() > 1 {
         return None;
     }
     let word = |w: &str| find_word(&up, w, 0);
-    if ["RETURNING", "UNION", "OVER", "JOIN", "CURRENT", "USING"].iter().any(|w| word(w).is_some()) {
+    if ["RETURNING", "UNION", "OVER", "CURRENT", "USING", "LATERAL"].iter().any(|w| word(w).is_some()) {
         return None;
     }
     // a PLAN of its own, already found good: the table NATURAL, or by the
@@ -1049,6 +1181,9 @@ pub(super) fn one_table_read_of(dbr: &Database, sql: &str) -> Option<TableRead> 
     let cut;
     let (text, up) = match word("PLAN") {
         Some(k) => {
+            if word("JOIN").is_some() {
+                return None;
+            }
             let (_, rest) = text[k + 4..].trim().strip_prefix('(')?.split_once(char::is_whitespace)?;
             let rest = rest.trim().strip_suffix(')')?.trim();
             given = Some(match rest.to_ascii_uppercase().as_str() {
@@ -1061,8 +1196,12 @@ pub(super) fn one_table_read_of(dbr: &Database, sql: &str) -> Option<TableRead> 
         None => (text, up.clone()),
     };
     let word = |w: &str| find_word(&up, w, 0);
+    // (behind the PLAN, which says it of a table)
+    if word("NATURAL").is_some() {
+        return None;
+    }
     let (table, wher, keys, first, sorts): (&str, Option<&str>, Vec<String>, bool, bool);
-    let mut grouped = false;
+    let (mut grouped, mut aggregated) = (false, false);
     if word("UPDATE") == Some(0) || word("DELETE") == Some(0) {
         if word("ORDER").is_some() || word("ROWS").is_some() {
             return None;
@@ -1084,6 +1223,7 @@ pub(super) fn one_table_read_of(dbr: &Database, sql: &str) -> Option<TableRead> 
             return None;
         }
         let one_first = find_word(list, "FIRST", 0) == Some(0);
+        aggregated = group.is_some() || has_aggregate(list);
         match (group, order, lone_minmax_of(proj)) {
             (Some(g), None, _) => {
                 grouped = true;
@@ -1141,9 +1281,7 @@ pub(super) fn one_table_read_of(dbr: &Database, sql: &str) -> Option<TableRead> 
             _ => return None,
         }
     }
-    let items = from_items(table)?;
-    let [it] = items.as_slice() else { return None };
-    one_read(dbr, it, wher, &keys, grouped, first, sorts, given.as_deref())
+    Some(Asked { table: table.to_string(), wher: wher.map(str::to_string), keys, grouped, aggregated, first, sorts, given })
 }
 
 /// What one table or one join of tables reads, as opt and the plan say it.

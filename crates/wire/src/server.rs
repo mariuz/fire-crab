@@ -27,6 +27,8 @@ use fire_crab_ods::ddl::{Grantee, RefAction};
 mod argnames;
 #[path = "plan_lines.rs"]
 mod plan_lines;
+#[path = "joins.rs"]
+mod joins;
 #[path = "privs.rs"]
 mod privs;
 #[path = "rowdump.rs"]
@@ -70789,8 +70791,14 @@ fn part_plan_text(plan: &Plan, db: &Option<Database>, sql: &str) -> (String, Str
     let (line, explained) = described_plan_text(plan, db, sql);
     // one table's read is asked of the optimizer's own rules
     // ([fire_crab_opt::retrieval])
-    match plan_lines::one_table_line(db, sql).map(|l| format!("\n{l}")) {
-        Some(l) if l != line => (l, String::new()),
+    let one = plan_lines::one_table_line(db, sql);
+    let single = one.is_some();
+    match one.or_else(|| plan_lines::join_line(db, sql)).map(|l| format!("\n{l}")) {
+        Some(l) => {
+            let kept = if l == line { explained.clone() } else { String::new() };
+            let corrected = if single { plan_lines::one_table_explained(db, sql, &explained) } else { None };
+            (l, corrected.unwrap_or(kept))
+        }
         _ => (line, explained),
     }
 }
@@ -73696,7 +73704,7 @@ fn plan_query(sql: &str, db: &Option<Database>) -> (Plan, Vec<Descriptor>) {
     // scan stand aside for the planner's -204
     let armed = outermost && SEMANTIC_SCAN_ARMED.with(|a| a.replace(false));
     let unresolved = match (&lint, db.as_ref()) {
-        (Some(LimitLint { err: None, .. }), Some(_)) if armed => first_unresolved_qualifier(sql, db),
+        (Some(LimitLint { err: None, .. }), Some(_)) if armed => first_unresolved_qualifier(joins::joins_as_chains(sql).as_deref().unwrap_or(sql), db),
         _ => None,
     };
     let out = match lint {
@@ -85074,6 +85082,9 @@ fn plan_query_inner_at_body(
     // ([rewrite_unlist])
     // an explicit PLAN, checked as the engine checks it and dropped
     // where the rows cannot differ ([honour_plan_clause])
+    if let Some(rw) = joins::joins_as_chains(sql) {
+        return plan_query_inner_at_body(&rw, db, params, in_view, base);
+    }
     match honour_plan_clause(sql, db) {
         Some(Ok(rw)) => return plan_query_inner_at_body(&rw, db, params, in_view, base),
         Some(Err(e)) => return Some(Plan::RefusedEval(e)),
@@ -157934,7 +157945,8 @@ fn exe_select_route(
         return None;
     }
     let db = database.as_ref()?;
-    let text = sql.trim().trim_end_matches(';').trim();
+    let chained = joins::joins_as_chains(sql);
+    let text = chained.as_deref().unwrap_or(sql).trim().trim_end_matches(';').trim();
     let with = matches!(plan, Plan::Compiled { .. }) && text.get(..4)?.eq_ignore_ascii_case("WITH");
     if !(with || text.get(..6)?.eq_ignore_ascii_case("SELECT")) || mask_literals(text).contains(';') {
         return None;
