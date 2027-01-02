@@ -226,6 +226,13 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
+## v0.5.105 — 2027-01-02
+
+The plan lines of one table and of joins as the engine's optimizer chooses them, composed for whole statements;
+indexes of texts, dates, several columns and expressions read by the executor.
+The full sweep: 724 gates, 32,115 checks the same as the engine.
+The upstream suite: 1624 of 2892.
+
 ## 2027-01-02 — plan lines, and the indexes the executor reads (`ods`, `opt`, `dsql`, `exe`, `wire`)
 
 - **Faster**: the executor reads an index of texts, dates, several columns or an expression; it knew those of one number
