@@ -222,6 +222,12 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
+## v0.5.103 — 2027-01-02
+
+Temporary tables declared in routines (DECLARE LOCAL TEMPORARY TABLE).
+The full sweep: 722 gates, 32,079 checks the same as the engine.
+The upstream suite: 1557 of 2893.
+
 ## 2027-01-02 — temporary tables declared in routines (`ods`, `dsql`, `exe`, `wire`)
 
 - **Converted**: `DECLARE [LOCAL] TEMPORARY TABLE` in procedures, functions, packages, triggers of tables and of

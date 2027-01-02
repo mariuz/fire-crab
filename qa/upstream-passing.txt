@@ -1077,6 +1077,13 @@ tests.functional.domain.create.test_41::test_1
 tests.functional.domain.create.test_54::test_1
 tests.functional.domain.drop.test_01::test_1
 tests.functional.domain.drop.test_02::test_1
+tests.functional.dtt.test_2e16c7c6::test_1
+tests.functional.dtt.test_3fa72696::test_1
+tests.functional.dtt.test_dtt_autonomous_tx::test_1
+tests.functional.dtt.test_dtt_incompatible_datatypes::test_1
+tests.functional.dtt.test_dtt_recursive_calls::test_1
+tests.functional.dtt.test_dtt_use_in_read_only_db::test_1
+tests.functional.dtt.test_f81c7866::test_1
 tests.functional.exception.alter.test_01::test_1
 tests.functional.exception.create.test_01::test_1
 tests.functional.exception.create.test_02::test_1
